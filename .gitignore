@@ -1,0 +1,17 @@
+build/
+out/
+sdk/
+third_party/
+*.log
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+*.user
+*.suo
+.vs/
+.vscode/
+__pycache__/
+*.pyc
