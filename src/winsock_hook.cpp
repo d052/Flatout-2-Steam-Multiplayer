@@ -235,13 +235,16 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
     std::string val = FindQr2Field(lobby, key);
     if (k == "hostname") {
         std::string baseName = !val.empty() ? val : (!lobby.roomName.empty() ? lobby.roomName : "FO2 Room");
+        std::string prefix;
         if (lobby.pingMs >= 0) {
             char pbuf[24] = {};
             _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, "[%dms] ", lobby.pingMs);
-            val = std::string(pbuf) + baseName;
-        } else {
-            val = baseName;
+            prefix += pbuf;
         }
+        if (lobby.inRace) {
+            prefix += "[IN RACE] ";
+        }
+        val = prefix + baseName;
         if (val.size() > 48) {
             val.resize(48);
         }
@@ -262,7 +265,7 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
         return val;
     }
     if (k == "tournament_type") return "";
-    if (k == "gamemode") return "openwaiting";
+    if (k == "gamemode") return lobby.inRace ? "closedplaying" : "openwaiting";
     if (k == "gamever") return "FO14";
     if (k == "gametype") return "race";
     if (k == "gamevariant") return "normal_race";

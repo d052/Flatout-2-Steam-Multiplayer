@@ -163,18 +163,26 @@ void PatchBitpackedAdvIp(std::vector<uint8_t>& pkt, uint32_t virtualIpNet) {
     }
 }
 
-std::vector<uint8_t> BuildUtf16PingPrefix(int pingMs) {
+std::vector<uint8_t> BuildUtf16RoomPrefix(int pingMs, bool inRace) {
     std::vector<uint8_t> out;
-    if (pingMs < 0 || pingMs > 9999) {
-        return out;
+    std::string ascii;
+    if (pingMs >= 0 && pingMs <= 9999) {
+        char prefixAscii[24] = {};
+        _snprintf_s(prefixAscii, sizeof(prefixAscii), _TRUNCATE, "[%dms] ", pingMs);
+        ascii += prefixAscii;
     }
-    char prefixAscii[24] = {};
-    _snprintf_s(prefixAscii, sizeof(prefixAscii), _TRUNCATE, "[%dms] ", pingMs);
-    for (const char* p = prefixAscii; *p; ++p) {
-        out.push_back(static_cast<uint8_t>(*p));
+    if (inRace) {
+        ascii += "[IN RACE] ";
+    }
+    for (char ch : ascii) {
+        out.push_back(static_cast<uint8_t>(ch));
         out.push_back(0x00);
     }
     return out;
+}
+
+std::vector<uint8_t> BuildUtf16PingPrefix(int pingMs) {
+    return BuildUtf16RoomPrefix(pingMs, false);
 }
 
 bool HasPingPrefixUtf16(const uint8_t* nameBytes, size_t byteLen) {
@@ -201,6 +209,7 @@ std::vector<uint8_t> BuildClientDiscoveryPacket(
     const std::vector<uint8_t>& rawAdv,
     const uint8_t token8[8],
     int pingMs,
+    bool inRace,
     uint32_t hostVirtualIpNet) {
     if (rawAdv.size() < 40) {
         return {};
@@ -208,7 +217,7 @@ std::vector<uint8_t> BuildClientDiscoveryPacket(
     std::vector<uint8_t> pkt = rawAdv;
     std::memcpy(pkt.data() + 28, token8, 8);
 
-    std::vector<uint8_t> prefix = BuildUtf16PingPrefix(pingMs);
+    std::vector<uint8_t> prefix = BuildUtf16RoomPrefix(pingMs, inRace);
     if (!prefix.empty() && FindAdvRoomNameEnd(pkt) != 0) {
         std::vector<uint8_t> out;
         out.reserve(pkt.size() + prefix.size());
@@ -280,6 +289,8 @@ struct BridgeState {
     bool hostAdvDirty = false;
     std::string hostQr2Str;
     bool hostQr2Dirty = false;
+    bool hostInRace = false;
+    bool hostInRaceDirty = false;
     DWORD lastHostSyncMs = 0;
 
     SteamAPICall_t createLobbyCall = 0;
@@ -351,6 +362,8 @@ void LeaveAndResetSessionLocked() {
     g_state.hostAdvDirty = false;
     g_state.hostQr2Str.clear();
     g_state.hostQr2Dirty = false;
+    g_state.hostInRace = false;
+    g_state.hostInRaceDirty = false;
     g_state.slotOrder.clear();
     g_state.playersSnapshot.clear();
     g_state.myFo14SessionId = 0;
@@ -808,7 +821,7 @@ void InjectDiscoveredLobbiesLocked() {
         if (peer.injectSock == INVALID_SOCKET) {
             continue;
         }
-        std::vector<uint8_t> pkt = BuildClientDiscoveryPacket(entry.advBytes, g_state.lastClientToken, entry.info.pingMs, peer.virtualIpNet);
+        std::vector<uint8_t> pkt = BuildClientDiscoveryPacket(entry.advBytes, g_state.lastClientToken, entry.info.pingMs, entry.info.inRace, peer.virtualIpNet);
         if (!pkt.empty()) {
             bool ok = RawSendLoopback(peer.injectSock, 23757, pkt.data(), static_cast<int>(pkt.size()));
             LogInfo("SteamBridge: Injected lobby \"%s\" ping=%dms ip=%s ok=%d",
@@ -1084,8 +1097,10 @@ void PublishHostLobbyMetadataLocked() {
     if (!g_state.myPingLocStr.empty()) {
         g_state.mmIf->SetLobbyData(lobby, "fo2_ping", g_state.myPingLocStr.c_str());
     }
+    g_state.mmIf->SetLobbyData(lobby, "fo2_in_race", g_state.hostInRace ? "1" : "0");
     g_state.hostAdvDirty = false;
     g_state.hostQr2Dirty = false;
+    g_state.hostInRaceDirty = false;
 }
 
 void SyncLobbySlotsAndPingsLocked(DWORD nowMs) {
@@ -1303,6 +1318,7 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
                     const char* pingLoc = g_state.mmIf->GetLobbyData(lobby, "fo2_ping");
                     const char* nameStr = g_state.mmIf->GetLobbyData(lobby, "fo2_name");
                     const char* qr2Str = g_state.mmIf->GetLobbyData(lobby, "fo2_qr2");
+                    const char* inRaceStr = g_state.mmIf->GetLobbyData(lobby, "fo2_in_race");
 
                     uint64_t hostSteamId = hostStr ? _strtoui64(hostStr, nullptr, 10) : 0;
                     std::vector<uint8_t> advBytes = HexToBytes(advHex);
@@ -1324,6 +1340,15 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
                     e.info.maxMembers = g_state.mmIf->GetLobbyMemberLimit(lobby);
                     if (e.info.maxMembers <= 0) e.info.maxMembers = 8;
                     ParseQr2KvText(qr2Str, e.info.qr2Fields);
+                    e.info.inRace = (inRaceStr && inRaceStr[0] == '1');
+                    if (!e.info.inRace) {
+                        for (const auto& kv : e.info.qr2Fields) {
+                            if (kv.first == "gamemode" && kv.second.find("playing") != std::string::npos) {
+                                e.info.inRace = true;
+                                break;
+                            }
+                        }
+                    }
                     e.advBytes = std::move(advBytes);
                     entries.push_back(std::move(e));
                 }
@@ -1550,7 +1575,7 @@ void WorkerThreadProc() {
             MaybeProbeLocalHostLocked(nowMs);
 
             if (g_state.isHosting && g_state.currentLobbyId != 0) {
-                if ((g_state.hostAdvDirty || g_state.hostQr2Dirty) && (nowMs - g_state.lastHostSyncMs >= 500)) {
+                if ((g_state.hostAdvDirty || g_state.hostQr2Dirty || g_state.hostInRaceDirty) && (nowMs - g_state.lastHostSyncMs >= 500)) {
                     g_state.lastHostSyncMs = nowMs;
                     PublishHostLobbyMetadataLocked();
                 }
@@ -1754,6 +1779,20 @@ void SteamBridge::OnHostQr2Heartbeat(const uint8_t* data, int len) {
     }
 }
 
+void SteamBridge::SetHostInRace(bool inRace) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (g_state.hostInRace == inRace) {
+        return;
+    }
+    g_state.hostInRace = inRace;
+    g_state.hostInRaceDirty = true;
+    LogInfo("SteamBridge: host race state -> %s", inRace ? "IN_RACE" : "IN_LOBBY");
+    if (g_state.isHosting && g_state.currentLobbyId != 0 && g_state.mmIf) {
+        g_state.mmIf->SetLobbyData(CSteamID(g_state.currentLobbyId), "fo2_in_race", inRace ? "1" : "0");
+        g_state.hostInRaceDirty = false;
+    }
+}
+
 void SteamBridge::OnClientDiscoveryQuery(const uint8_t* token8) {
     if (!token8) {
         return;
@@ -1785,6 +1824,18 @@ void SteamBridge::SendToVirtualIp(uint32_t destIpNet, uint16_t destPortHost, con
     }
     std::lock_guard<std::mutex> lock(g_state.mutex);
     auto it = g_state.ipToPeerIdx.find(destIpNet);
+    if (it == g_state.ipToPeerIdx.end() || it->second >= g_state.peers.size()) {
+        // Re-hydrate peer mapping from discoveredLobbies when retrying Join without refreshing the list
+        for (const auto& entry : g_state.discoveredLobbies) {
+            if (entry.info.virtualIpNet == destIpNet &&
+                entry.info.hostSteamId != 0 &&
+                entry.info.hostSteamId != g_state.mySteamId) {
+                EnsurePeerLocked(entry.info.hostSteamId, entry.info.lobbyId, entry.info.virtualIpNet);
+                it = g_state.ipToPeerIdx.find(destIpNet);
+                break;
+            }
+        }
+    }
     if (it == g_state.ipToPeerIdx.end() || it->second >= g_state.peers.size()) {
         LogInfo("SteamBridge: SendToVirtualIp unknown ip=%s port=%u",
                 FormatIpNet(destIpNet).c_str(), destPortHost);
