@@ -12,6 +12,8 @@ endif()
 add_subdirectory(third_party/minhook)
 
 add_library(winmm SHARED
+    src/bot_manager.cpp
+    src/bot_manager.h
     src/dllmain.cpp
     src/logger.cpp
     src/logger.h

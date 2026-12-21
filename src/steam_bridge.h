@@ -15,6 +15,7 @@ struct DiscoveredLobbyInfo {
     int pingMs = -1;
     int memberCount = 1;
     int maxMembers = 8;
+    bool inRace = false;
     std::vector<std::pair<std::string, std::string>> qr2Fields;
 };
 
@@ -44,6 +45,9 @@ public:
 
     // Called when FlatOut2.exe sends a GameSpy QR2 heartbeat (0x03 ...) to 127.0.0.1:27900
     void OnHostQr2Heartbeat(const uint8_t* data, int len);
+
+    // Called from Session hooks to publish whether the host is currently racing (not joinable in lobby)
+    void SetHostInRace(bool inRace);
 
     // Called when FlatOut2.exe broadcasts a 36-byte FO14 search query
     void OnClientDiscoveryQuery(const uint8_t* token8);

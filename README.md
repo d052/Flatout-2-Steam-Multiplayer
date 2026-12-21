@@ -10,8 +10,10 @@
   - Локальный эмулятор мастер-сервера GameSpy/OpenSpy (SB2 + QR2) связывает вкладку **«Сетевая игра → Онлайн»** напрямую со **Steam Matchmaking**.
   - Режим **«Сетевая игра → Локальная сеть»** также полностью поддерживается.
 - **Общий список комнат по всему миру** — игроки с установленным модом видят открытые комнаты друг друга прямо в стандартном поиске.
-- **Отображение пинга родным шрифтом игры:**
-  - `[XXms]` рядом с названием комнаты в списке серверов;
+- **Боты в сетевой игре (`AI BOTS`, 0–7):**
+  - Встроенный пункт прямо в родном меню создания игры и в настройках лобби — можно добавить до 7 ботов (до 8 участников в заезде) в режимах **Гонка** и **Дерби**.
+- **Отображение пинга и статуса гонки родным шрифтом игры:**
+  - `[XXms]` и `[IN RACE]` (если заезд уже идёт) рядом с названием комнаты в списке серверов;
   - `[XXms]` рядом с ником игроков при входе в лобби.
 - **Низкий пинг + обход NAT (Steam Networking):**
   - Сначала пробуется прямое зашифрованное соединение **ICE P2P**;
@@ -58,8 +60,10 @@ A drop-in `winmm.dll` proxy plugin for the **Steam version of FlatOut 2** that r
   - Built-in local GameSpy/OpenSpy master & QR2 responder bridges the native **Multiplayer → Online** menu directly to **Steam Matchmaking**.
   - **Multiplayer → LAN** discovery and hosting also work out of the box.
 - **Worldwide public lobby list** — any player with this plugin sees active rooms directly in the in-game server browser.
-- **Native in-game ping display:**
-  - `[XXms]` next to room names in the server list;
+- **AI Bots in Multiplayer (`AI BOTS`, 0–7):**
+  - Native option integrated directly into the Create Game and Lobby Options menus — add up to 7 AI bots (up to 8 total racers) in **Race** and **Derby** modes.
+- **Native in-game ping & race status display:**
+  - `[XXms]` and `[IN RACE]` (when a race is already underway) next to room names in the server list;
   - `[XXms]` next to player names upon joining a lobby.
 - **Direct P2P + automatic Steam Relay fallback:**
   - Uses Steam Networking (`ICE P2P` first for lowest latency, falling back to **Steam Datagram Relay** behind strict NAT).

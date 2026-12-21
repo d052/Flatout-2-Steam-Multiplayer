@@ -34,6 +34,10 @@ void InitLogger() {
     wchar_t logPath[MAX_PATH] = {};
     _snwprintf_s(logPath, MAX_PATH, _TRUNCATE, L"%sfo2mp.log", exePath);
 
+    wchar_t prevLogPath[MAX_PATH] = {};
+    _snwprintf_s(prevLogPath, MAX_PATH, _TRUNCATE, L"%sfo2mp_prev.log", exePath);
+    CopyFileW(logPath, prevLogPath, FALSE);
+
     _wfopen_s(&g_logFile, logPath, L"w");
     g_startTick = GetTickCount();
     if (g_logFile) {
