@@ -50,6 +50,7 @@ constexpr uintptr_t kAddr_Session_StartRace          = 0x004EF5E0;
 constexpr uintptr_t kAddr_Session_DeletePlayerByPtr  = 0x004F04D0;
 constexpr uintptr_t kAddr_ReplPlayer_Callback        = 0x004F34D0;
 constexpr uintptr_t kAddr_ReplList_Insert            = 0x004F5840;
+constexpr uintptr_t kAddr_Keyboard_EnqueueKeyEvent   = 0x00550350;
 
 // Lua 5.1 C API (compiled with lua_Number = float!)
 constexpr int kLuaGlobalsIndex                       = -10002; // 0xFFFFD8EE
@@ -1645,6 +1646,47 @@ bool CreateAddrHookOnly(const char* name, uintptr_t addr, FnPtr detour, FnPtr* o
     return true;
 }
 
+using FnNakedVoid = void(__cdecl*)();
+FnNakedVoid g_orig_EnqueueKeyEvent = nullptr;
+
+void __stdcall FixUnicodeKeyEvent(uint32_t* args) {
+    if (!args) {
+        return;
+    }
+    // Keyboard ring-buffer entry pushed by FlatOut2's WM_KEYDOWN handler:
+    //   args[0] = charCode from ToAscii (single-byte CP1251/ANSI or 0)
+    //   args[1] = vkCode
+    //   args[2] = flags (0 on char path, lParam on non-char path)
+    //   args[3] = UTF-16 wchar_t from ToUnicode (0 if ToUnicode != 1)
+    // TextEdit::ProcessKeyQueue (0x005490E6) mistakenly reads args[0] instead of
+    // args[3] even though TextEdit and TextChat are native UTF-16 std::wstring.
+    uint32_t unicodeCh = args[3] & 0xFFFFU;
+    if (unicodeCh == 0x0451U) {
+        unicodeCh = 0x0435U; // 'ё' -> 'е' (FlatOut 2's bitmap font lacks 0x0451 glyph)
+    } else if (unicodeCh == 0x0401U) {
+        unicodeCh = 0x0415U; // 'Ё' -> 'Е' (FlatOut 2's bitmap font lacks 0x0401 glyph)
+    }
+    if (unicodeCh != 0) {
+        args[0] = unicodeCh;
+        args[2] = 0;
+    }
+}
+
+__declspec(naked) void Hook_EnqueueKeyEvent() {
+    __asm {
+        push eax
+        push ecx
+        push edx
+        lea eax, [esp + 16]
+        push eax
+        call FixUnicodeKeyEvent
+        pop edx
+        pop ecx
+        pop eax
+        jmp dword ptr [g_orig_EnqueueKeyEvent]
+    }
+}
+
 bool EnableAddrHook(const char* name, uintptr_t addr) {
     MH_STATUS st = MH_EnableHook(reinterpret_cast<LPVOID>(addr));
     if (st != MH_OK) {
@@ -1686,6 +1728,7 @@ bool InstallBotHooks() {
     ok &= CreateAddrHookOnly("Session::Update", kAddr_Session_Update, &Hook_Session_Update, &g_orig_Session_Update);
     ok &= CreateAddrHookOnly("Session::DeleteSession", kAddr_Session_DeleteSession, &Hook_Session_DeleteSession, &g_orig_Session_DeleteSession);
     ok &= CreateAddrHookOnly("Session::StartRace", kAddr_Session_StartRace, &Hook_Session_StartRace, &g_orig_Session_StartRace);
+    ok &= CreateAddrHookOnly("Keyboard::EnqueueKeyEvent", kAddr_Keyboard_EnqueueKeyEvent, &Hook_EnqueueKeyEvent, &g_orig_EnqueueKeyEvent);
 
     if (ok) {
         ok &= EnableAddrHook("lua_load", kAddr_lua_load);
@@ -1700,6 +1743,7 @@ bool InstallBotHooks() {
         ok &= EnableAddrHook("Session::Update", kAddr_Session_Update);
         ok &= EnableAddrHook("Session::DeleteSession", kAddr_Session_DeleteSession);
         ok &= EnableAddrHook("Session::StartRace", kAddr_Session_StartRace);
+        ok &= EnableAddrHook("Keyboard::EnqueueKeyEvent", kAddr_Keyboard_EnqueueKeyEvent);
     }
 
     g_botHooksInstalled.store(ok);
@@ -1728,6 +1772,7 @@ void RemoveBotHooks() {
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddr_Session_Update));
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddr_Session_DeleteSession));
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddr_Session_StartRace));
+    MH_DisableHook(reinterpret_cast<LPVOID>(kAddr_Keyboard_EnqueueKeyEvent));
     LogInfo("[BOTS] Bot hooks removed.");
 }
 
