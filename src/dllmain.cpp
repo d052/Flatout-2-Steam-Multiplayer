@@ -4,6 +4,7 @@
 #include "bot_manager.h"
 #include "logger.h"
 #include "steam_bridge.h"
+#include "update_checker.h"
 #include "winmm_proxy.h"
 #include "winsock_hook.h"
 
@@ -103,6 +104,7 @@ DWORD WINAPI InitModThread(LPVOID) {
 
     fo2mp::InstallWinsockHooks();
     fo2mp::InstallBotHooks();
+    fo2mp::StartUpdateCheckAsync();
 
     // Wait up to 15s for fo2_zoom.dll to load and initialize steam_api.dll
     for (int i = 0; i < 60; ++i) {

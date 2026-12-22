@@ -307,6 +307,7 @@ struct BridgeState {
     bool hasClientToken = false;
     DWORD lastDiscoveryQueryMs = 0;
     DWORD lastLobbyRefreshMs = 0;
+    DWORD lastLobbyListCompletedMs = 0;
     bool injectOnNextLobbyList = false;
     std::vector<CachedLobbyEntry> discoveredLobbies;
 
@@ -1354,6 +1355,7 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
                 }
 
                 g_state.discoveredLobbies = std::move(entries);
+                g_state.lastLobbyListCompletedMs = nowMs;
                 LogInfo("SteamBridge: Lobby list updated -> %zu active FO2 rooms.",
                         g_state.discoveredLobbies.size());
 
@@ -1988,6 +1990,40 @@ std::vector<DiscoveredLobbyInfo> SteamBridge::GetDiscoveredLobbiesSnapshot() {
         out.push_back(e.info);
     }
     return out;
+}
+
+bool SteamBridge::GetMenuOnlineStats(int* outRooms, int* outPlayers, bool* outReady) {
+    if (outRooms) *outRooms = 0;
+    if (outPlayers) *outPlayers = 0;
+    if (outReady) *outReady = false;
+
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (!g_state.running.load() || !g_state.mmIf) {
+        return false;
+    }
+
+    const DWORD nowMs = GetTickCount();
+    const bool firstQuery = (g_state.lastLobbyRefreshMs == 0);
+    if (!g_state.isHosting && g_state.currentLobbyId == 0 && g_state.lobbyListCall == 0 &&
+        (firstQuery || (nowMs - g_state.lastLobbyRefreshMs >= 15000))) {
+        g_state.lastLobbyRefreshMs = nowMs;
+        g_state.mmIf->AddRequestLobbyListStringFilter("fo2_ver", "1", k_ELobbyComparisonEqual);
+        g_state.mmIf->AddRequestLobbyListDistanceFilter(k_ELobbyDistanceFilterWorldwide);
+        g_state.mmIf->AddRequestLobbyListResultCountFilter(50);
+        g_state.lobbyListCall = g_state.mmIf->RequestLobbyList();
+        g_state.lobbyListInFlight.store(g_state.lobbyListCall != 0);
+    }
+
+    const bool ready = (g_state.lastLobbyListCompletedMs != 0);
+    int rooms = static_cast<int>(g_state.discoveredLobbies.size());
+    int players = 0;
+    for (const auto& e : g_state.discoveredLobbies) {
+        players += (e.info.memberCount > 0) ? e.info.memberCount : 1;
+    }
+    if (outRooms) *outRooms = rooms;
+    if (outPlayers) *outPlayers = players;
+    if (outReady) *outReady = ready;
+    return true;
 }
 
 std::vector<LobbyPlayerInfo> SteamBridge::GetLobbyPlayersSnapshot() {

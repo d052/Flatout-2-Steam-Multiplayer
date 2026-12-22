@@ -4,6 +4,7 @@
 #include "bot_manager.h"
 #include "logger.h"
 #include "steam_bridge.h"
+#include "update_checker.h"
 
 #include <MinHook.h>
 
@@ -812,6 +813,32 @@ int __cdecl Lua_FO2MP_IsMultiplayer(lua_State* L) {
     return 1;
 }
 
+int __cdecl Lua_FO2MP_GetOnlineStats(lua_State* L) {
+    int rooms = 0;
+    int players = 0;
+    bool ready = false;
+    SteamBridge::Instance().GetMenuOnlineStats(&rooms, &players, &ready);
+    LuaPushNumber(L, static_cast<float>(ready ? rooms : -1));
+    LuaPushNumber(L, static_cast<float>(players));
+    return 2;
+}
+
+int __cdecl Lua_FO2MP_GetUpdateVersion(lua_State* L) {
+    int maj = 0, min = 0, pat = 0;
+    GetAvailableUpdateVersion(&maj, &min, &pat);
+    LuaPushNumber(L, static_cast<float>(maj));
+    LuaPushNumber(L, static_cast<float>(min));
+    LuaPushNumber(L, static_cast<float>(pat));
+    return 3;
+}
+
+int __cdecl Lua_FO2MP_GetCurrentVersion(lua_State* L) {
+    LuaPushNumber(L, static_cast<float>(kModVersionMajor));
+    LuaPushNumber(L, static_cast<float>(kModVersionMinor));
+    LuaPushNumber(L, static_cast<float>(kModVersionPatch));
+    return 3;
+}
+
 // Always register FO2MP_* globals on L without caching lua_State* pointers:
 // FlatOut 2 destroys and recreates the menu lua_State at the exact same heap address
 // when returning from a race/derby to the lobby, so pointer caching leaves FO2MP_* nil!
@@ -824,6 +851,9 @@ void RegisterAllLuaFunctions(lua_State* L) {
     RegisterLuaFunction(L, "FO2MP_GetBotSkill", &Lua_FO2MP_GetBotSkill);
     RegisterLuaFunction(L, "FO2MP_SetBotSkill", &Lua_FO2MP_SetBotSkill);
     RegisterLuaFunction(L, "FO2MP_IsMultiplayer", &Lua_FO2MP_IsMultiplayer);
+    RegisterLuaFunction(L, "FO2MP_GetOnlineStats", &Lua_FO2MP_GetOnlineStats);
+    RegisterLuaFunction(L, "FO2MP_GetUpdateVersion", &Lua_FO2MP_GetUpdateVersion);
+    RegisterLuaFunction(L, "FO2MP_GetCurrentVersion", &Lua_FO2MP_GetCurrentVersion);
     RegisterLuaFunction(L, "FO2MP_GetBotCount", &Lua_FO2MP_GetBotCount);
     RegisterLuaFunction(L, "FO2MP_AddBot", &Lua_FO2MP_AddBot);
     RegisterLuaFunction(L, "FO2MP_RemoveLastBot", &Lua_FO2MP_RemoveLastBot);
@@ -990,6 +1020,156 @@ bool PatchMultiplayerCreateGame(std::string& src) {
         "\tif AISkill and FO2MP_SetBotSkill then\r\n"
         "\t\tFO2MP_SetBotSkill(GetSelectedItemValue(AISkill))\r\n"
         "\tend");
+
+    return ok;
+}
+
+bool PatchMainMenuOnlineCounter(std::string& src) {
+    bool ok = true;
+
+    ok &= ReplaceFirst(
+        src,
+        "function menu_mainmenu.init(self)\r\n\tself.parent:init(self)",
+        "function menu_mainmenu.init(self)\r\n\tself.parent:init(self)\r\n"
+        "\tself._fo2mp_status_text = nil\r\n"
+        "\tself._fo2mp_next_check = 0\r\n"
+        "\tself._fo2mp_status_win = StaticText{\r\n"
+        "\t\tName=\"fo2mp_online_status\",\r\n"
+        "\t\tTitle=ConvertToWString(\"ROOMS: ...\"),\r\n"
+        "\t\tPosition=SAFEPOS(16, 72),\r\n"
+        "\t\tSize=SIZE(320, 28),\r\n"
+        "\t\tLayer=6,\r\n"
+        "\t\tFont=fontmedium(),\r\n"
+        "\t\tColor=GetPaletteColor(34)\r\n"
+        "\t}\r\n"
+        "\tself._fo2mp_update_text = \"\"\r\n"
+        "\tself._fo2mp_update_win = StaticText{\r\n"
+        "\t\tName=\"fo2mp_update_status\",\r\n"
+        "\t\tTitle=L\"\",\r\n"
+        "\t\tPosition=SAFEPOS(16, 94),\r\n"
+        "\t\tSize=SIZE(360, 24),\r\n"
+        "\t\tLayer=6,\r\n"
+        "\t\tFont=fontsmall(),\r\n"
+        "\t\tColor=GetPaletteColor(34)\r\n"
+        "\t}");
+
+    ok &= ReplaceFirst(
+        src,
+        "function menu_mainmenu.update(self,time)\r\n\tself.parent:update(self,time)",
+        "function menu_mainmenu.update(self,time)\r\n\tself.parent:update(self,time)\r\n"
+        "\tif self._fo2mp_status_win and FO2MP_GetOnlineStats and (not self._fo2mp_next_check or time >= self._fo2mp_next_check) then\r\n"
+        "\t\tself._fo2mp_next_check = time + 0.5\r\n"
+        "\t\tlocal rooms, players = FO2MP_GetOnlineStats()\r\n"
+        "\t\tlocal txt = \"ROOMS: ...\"\r\n"
+        "\t\tif rooms and rooms >= 0 then\r\n"
+        "\t\t\tif rooms > 0 then\r\n"
+        "\t\t\t\ttxt = string.format(\"ROOMS: %d (%d)\", rooms, players or 0)\r\n"
+        "\t\t\telse\r\n"
+        "\t\t\t\ttxt = \"ROOMS: 0\"\r\n"
+        "\t\t\tend\r\n"
+        "\t\tend\r\n"
+        "\t\tif txt ~= self._fo2mp_status_text then\r\n"
+        "\t\t\tself._fo2mp_status_text = txt\r\n"
+        "\t\t\tself._fo2mp_status_win:SetTitle(ConvertToWString(txt))\r\n"
+        "\t\tend\r\n"
+        "\t\tif self._fo2mp_update_win and FO2MP_GetCurrentVersion then\r\n"
+        "\t\t\tlocal cmaj, cmin, cpat = FO2MP_GetCurrentVersion()\r\n"
+        "\t\t\tlocal utxt = string.format(\"FO2MP v%d.%d.%d\", cmaj or 1, cmin or 0, cpat or 0)\r\n"
+        "\t\t\tif FO2MP_GetUpdateVersion then\r\n"
+        "\t\t\t\tlocal maj, min, pat = FO2MP_GetUpdateVersion()\r\n"
+        "\t\t\t\tif maj and maj > 0 then\r\n"
+        "\t\t\t\t\tutxt = string.format(\"%s (UPDATE: v%d.%d.%d)\", utxt, maj, min or 0, pat or 0)\r\n"
+        "\t\t\t\tend\r\n"
+        "\t\t\tend\r\n"
+        "\t\t\tif utxt ~= self._fo2mp_update_text then\r\n"
+        "\t\t\t\tself._fo2mp_update_text = utxt\r\n"
+        "\t\t\t\tself._fo2mp_update_win:SetTitle(ConvertToWString(utxt))\r\n"
+        "\t\t\tend\r\n"
+        "\t\tend\r\n"
+        "\tend");
+
+    ok &= ReplaceFirst(
+        src,
+        "function menu_mainmenu.deinit(self)\r\n\tself.parent:deinit(self)",
+        "function menu_mainmenu.deinit(self)\r\n\tself._fo2mp_status_win = nil\r\n\tself._fo2mp_status_text = nil\r\n\tself._fo2mp_update_win = nil\r\n\tself._fo2mp_update_text = nil\r\n\tself.parent:deinit(self)");
+
+    return ok;
+}
+
+bool PatchMultiplayerMenuOnlineCounter(std::string& src) {
+    bool ok = true;
+
+    ok &= ReplaceFirst(
+        src,
+        "function menu_multiplayer.init(self) \r\n\tself.parent:init(self)",
+        "function menu_multiplayer.init(self)\r\n\tself.parent:init(self)\r\n"
+        "\tself._fo2mp_status_text = nil\r\n"
+        "\tself._fo2mp_next_check = 0\r\n"
+        "\tself._fo2mp_status_win = StaticText{\r\n"
+        "\t\tName=\"fo2mp_online_status\",\r\n"
+        "\t\tTitle=ConvertToWString(\"ROOMS: ...\"),\r\n"
+        "\t\tPosition=SAFEPOS(16, 72),\r\n"
+        "\t\tSize=SIZE(320, 28),\r\n"
+        "\t\tLayer=6,\r\n"
+        "\t\tFont=fontmedium(),\r\n"
+        "\t\tColor=GetPaletteColor(34)\r\n"
+        "\t}\r\n"
+        "\tself._fo2mp_update_text = \"\"\r\n"
+        "\tself._fo2mp_update_win = StaticText{\r\n"
+        "\t\tName=\"fo2mp_update_status\",\r\n"
+        "\t\tTitle=L\"\",\r\n"
+        "\t\tPosition=SAFEPOS(16, 94),\r\n"
+        "\t\tSize=SIZE(360, 24),\r\n"
+        "\t\tLayer=6,\r\n"
+        "\t\tFont=fontsmall(),\r\n"
+        "\t\tColor=GetPaletteColor(34)\r\n"
+        "\t}");
+
+    if (!ok) {
+        ok = ReplaceFirst(
+            src,
+            "function menu_multiplayer.init(self)\r\n\tself.parent:init(self)",
+            "function menu_multiplayer.init(self)\r\n\tself.parent:init(self)\r\n"
+            "\tself._fo2mp_status_text = nil\r\n"
+            "\tself._fo2mp_next_check = 0\r\n"
+            "\tself._fo2mp_status_win = StaticText{\r\n"
+            "\t\tName=\"fo2mp_online_status\",\r\n"
+            "\t\tTitle=ConvertToWString(\"ROOMS: ...\"),\r\n"
+            "\t\tPosition=SAFEPOS(16, 72),\r\n"
+            "\t\tSize=SIZE(320, 28),\r\n"
+            "\t\tLayer=6,\r\n"
+            "\t\tFont=fontmedium(),\r\n"
+            "\t\tColor=GetPaletteColor(34)\r\n"
+            "\t}");
+    }
+
+    ok &= ReplaceFirst(
+        src,
+        "function menu_multiplayer.deinit(self)",
+        "function menu_multiplayer.update(self,time)\r\n"
+        "\tself.parent:update(self,time)\r\n"
+        "\tif self._fo2mp_status_win and FO2MP_GetOnlineStats and (not self._fo2mp_next_check or time >= self._fo2mp_next_check) then\r\n"
+        "\t\tself._fo2mp_next_check = time + 0.5\r\n"
+        "\t\tlocal rooms, players = FO2MP_GetOnlineStats()\r\n"
+        "\t\tlocal txt = \"ROOMS: ...\"\r\n"
+        "\t\tif rooms and rooms >= 0 then\r\n"
+        "\t\t\tif rooms > 0 then\r\n"
+        "\t\t\t\ttxt = string.format(\"ROOMS: %d (%d)\", rooms, players or 0)\r\n"
+        "\t\t\telse\r\n"
+        "\t\t\t\ttxt = \"ROOMS: 0\"\r\n"
+        "\t\t\tend\r\n"
+        "\t\tend\r\n"
+        "\t\tif txt ~= self._fo2mp_status_text then\r\n"
+        "\t\t\tself._fo2mp_status_text = txt\r\n"
+        "\t\t\tself._fo2mp_status_win:SetTitle(ConvertToWString(txt))\r\n"
+        "\t\tend\r\n"
+        "\tend\r\n"
+        "end\r\n\r\n"
+        "function menu_multiplayer.deinit(self)\r\n"
+        "\tself._fo2mp_status_win = nil\r\n"
+        "\tself._fo2mp_status_text = nil\r\n"
+        "\tself._fo2mp_update_win = nil\r\n"
+        "\tself._fo2mp_update_text = nil");
 
     return ok;
 }
@@ -1286,8 +1466,10 @@ int __cdecl Hook_lua_load(lua_State* L, lua_Reader reader, void* data, const cha
         const bool isCreateGame = EndsWith(lower, "multiplayercreategame.bed");
         const bool isLobby = EndsWith(lower, "multiplayerlobby.bed");
         const bool isHandicap = EndsWith(lower, "handicap.bed");
+        const bool isMainMenu = EndsWith(lower, "mainmenu.bed");
+        const bool isMpMenu = EndsWith(lower, "multiplayermenu.bed");
 
-        if (isChangeOpts || isCreateGame || isLobby || isHandicap) {
+        if (isChangeOpts || isCreateGame || isLobby || isHandicap || isMainMenu || isMpMenu) {
             std::string src;
             for (;;) {
                 size_t chunkSize = 0;
@@ -1309,6 +1491,10 @@ int __cdecl Hook_lua_load(lua_State* L, lua_Reader reader, void* data, const cha
                 patched = PatchHandicapBed(src);
                 LogInfo("[BOTS] Patched handicap.bed for MP (skill=%d, bytes=%u)",
                         g_desiredBotSkill, static_cast<unsigned>(src.size()));
+            } else if (isMainMenu) {
+                patched = PatchMainMenuOnlineCounter(src);
+            } else if (isMpMenu) {
+                patched = PatchMultiplayerMenuOnlineCounter(src);
             }
 
             LogInfo("[BOTS] lua_load '%s' (state=%p): bytes=%u patched=%d",

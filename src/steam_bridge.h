@@ -69,6 +69,7 @@ public:
 
     // Snapshot for UI / diagnostics / Online SB2 master server
     void RequestLobbyRefresh();
+    bool GetMenuOnlineStats(int* outRooms, int* outPlayers, bool* outReady);
     std::vector<DiscoveredLobbyInfo> RefreshOnlineLobbiesAndSnapshot(uint32_t maxWaitMs);
     std::vector<DiscoveredLobbyInfo> GetDiscoveredLobbiesSnapshot();
     std::vector<LobbyPlayerInfo> GetLobbyPlayersSnapshot();
