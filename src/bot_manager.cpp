@@ -183,6 +183,7 @@ std::atomic<bool> g_botHooksInstalled{false};
 std::mutex g_botMutex;
 std::vector<void*> g_bots;
 int g_desiredBots = 0;
+int g_desiredBotSkill = 2; // 1=EASY, 2=NORMAL, 3=HARD, 4=PRO
 uint64_t g_nextBotUid = 0x464F32424F540001ULL; // "FO2BOT\0\1"
 
 // Race-end grace timer when all humans finished/DNF'd and only AI bots remain on track
@@ -788,6 +789,29 @@ int __cdecl Lua_FO2MP_Log(lua_State* L) {
     return 0;
 }
 
+int __cdecl Lua_FO2MP_GetBotSkill(lua_State* L) {
+    LuaPushNumber(L, static_cast<float>(g_desiredBotSkill));
+    return 1;
+}
+
+int __cdecl Lua_FO2MP_SetBotSkill(lua_State* L) {
+    int v = (LuaGetTop(L) >= 1) ? LuaToInteger(L, 1) : 2;
+    if (v < 1) v = 1;
+    if (v > 4) v = 4;
+    if (g_desiredBotSkill != v) {
+        g_desiredBotSkill = v;
+        LogInfo("[BOTS] AI skill set to %d (1=EASY, 2=NORMAL, 3=HARD, 4=PRO)", v);
+    }
+    return 0;
+}
+
+int __cdecl Lua_FO2MP_IsMultiplayer(lua_State* L) {
+    uint8_t* gf = GetGameFlow();
+    const bool isMp = (gf && *reinterpret_cast<int32_t*>(gf + kOff_GameFlow_Mode) == 6);
+    LuaPushBool(L, isMp);
+    return 1;
+}
+
 // Always register FO2MP_* globals on L without caching lua_State* pointers:
 // FlatOut 2 destroys and recreates the menu lua_State at the exact same heap address
 // when returning from a race/derby to the lobby, so pointer caching leaves FO2MP_* nil!
@@ -797,6 +821,9 @@ void RegisterAllLuaFunctions(lua_State* L) {
     }
     RegisterLuaFunction(L, "FO2MP_GetDesiredBots", &Lua_FO2MP_GetDesiredBots);
     RegisterLuaFunction(L, "FO2MP_SetDesiredBots", &Lua_FO2MP_SetDesiredBots);
+    RegisterLuaFunction(L, "FO2MP_GetBotSkill", &Lua_FO2MP_GetBotSkill);
+    RegisterLuaFunction(L, "FO2MP_SetBotSkill", &Lua_FO2MP_SetBotSkill);
+    RegisterLuaFunction(L, "FO2MP_IsMultiplayer", &Lua_FO2MP_IsMultiplayer);
     RegisterLuaFunction(L, "FO2MP_GetBotCount", &Lua_FO2MP_GetBotCount);
     RegisterLuaFunction(L, "FO2MP_AddBot", &Lua_FO2MP_AddBot);
     RegisterLuaFunction(L, "FO2MP_RemoveLastBot", &Lua_FO2MP_RemoveLastBot);
@@ -842,7 +869,7 @@ bool PatchLobbyChangeOptions(std::string& src) {
     ok &= ReplaceFirst(
         src,
         "local DerbyDamageLevel=10",
-        "local DerbyDamageLevel=10\r\nlocal AIBots=8");
+        "local DerbyDamageLevel=10\r\nlocal AIBots=8\r\nlocal AISkill=9");
 
     ok &= ReplaceFirst(
         src,
@@ -857,6 +884,16 @@ bool PatchLobbyChangeOptions(std::string& src) {
         "\t\t\tL\"Number of AI bot drivers in lobby\"\r\n"
         "\t\t})\r\n"
         "\t\tAIBots = table.getn(OptionItems)\r\n"
+        "\t\ttable.insert(OptionItems, {\r\n"
+        "\t\t\tL\"AI SKILL\",\r\n"
+        "\t\t\t{L\"EASY\", L\"NORMAL\", L\"HARD\", L\"PRO\"},\r\n"
+        "\t\t\t{1, 2, 3, 4},\r\n"
+        "\t\t\t2,\r\n"
+        "\t\t\ttrue,\r\n"
+        "\t\t\tnil,\r\n"
+        "\t\t\tL\"AI bot driving difficulty\"\r\n"
+        "\t\t})\r\n"
+        "\t\tAISkill = table.getn(OptionItems)\r\n"
         "\t\tNumOptions = table.getn(OptionItems)");
 
     ok &= ReplaceFirst(
@@ -868,6 +905,12 @@ bool PatchLobbyChangeOptions(std::string& src) {
         "\t\tif curBots < 0 then curBots = 0 elseif curBots > 7 then curBots = 7 end\r\n"
         "\t\tSetSelectedItem(AIBots, curBots + 1)\r\n"
         "\t\tSetEnabled(AIBots, true)\r\n"
+        "\tend\r\n"
+        "\tif AISkill and OptionItems[AISkill] then\r\n"
+        "\t\tlocal curSkill = FO2MP_GetBotSkill and FO2MP_GetBotSkill() or 2\r\n"
+        "\t\tif curSkill < 1 then curSkill = 1 elseif curSkill > 4 then curSkill = 4 end\r\n"
+        "\t\tSetSelectedItem(AISkill, curSkill)\r\n"
+        "\t\tSetEnabled(AISkill, true)\r\n"
         "\tend");
 
     ok &= ReplaceFirst(
@@ -876,6 +919,9 @@ bool PatchLobbyChangeOptions(std::string& src) {
         "info.DerbyDamageLevel\t= GetSelectedItemValue(DerbyDamageLevel)\r\n"
         "\tif AIBots and FO2MP_SetDesiredBots then\r\n"
         "\t\tFO2MP_SetDesiredBots(GetSelectedItemValue(AIBots))\r\n"
+        "\tend\r\n"
+        "\tif AISkill and FO2MP_SetBotSkill then\r\n"
+        "\t\tFO2MP_SetBotSkill(GetSelectedItemValue(AISkill))\r\n"
         "\tend\r\n"
         "\tif FO2MP_SyncBotsInLobby then\r\n"
         "\t\tFO2MP_SyncBotsInLobby(true)\r\n"
@@ -890,7 +936,7 @@ bool PatchMultiplayerCreateGame(std::string& src) {
     ok &= ReplaceFirst(
         src,
         "local DerbyDamageLevel=10",
-        "local DerbyDamageLevel=10\r\nlocal AIBots=8");
+        "local DerbyDamageLevel=10\r\nlocal AIBots=8\r\nlocal AISkill=9");
 
     ok &= ReplaceFirst(
         src,
@@ -905,6 +951,16 @@ bool PatchMultiplayerCreateGame(std::string& src) {
         "\t\t\tL\"Number of AI bot drivers in lobby\"\r\n"
         "\t\t})\r\n"
         "\t\tAIBots = table.getn(OptionItems)\r\n"
+        "\t\ttable.insert(OptionItems, {\r\n"
+        "\t\t\tL\"AI SKILL\",\r\n"
+        "\t\t\t{L\"EASY\", L\"NORMAL\", L\"HARD\", L\"PRO\"},\r\n"
+        "\t\t\t{1, 2, 3, 4},\r\n"
+        "\t\t\t2,\r\n"
+        "\t\t\ttrue,\r\n"
+        "\t\t\tnil,\r\n"
+        "\t\t\tL\"AI bot driving difficulty\"\r\n"
+        "\t\t})\r\n"
+        "\t\tAISkill = table.getn(OptionItems)\r\n"
         "\t\tNumOptions = table.getn(OptionItems)");
 
     ok &= ReplaceFirst(
@@ -916,6 +972,12 @@ bool PatchMultiplayerCreateGame(std::string& src) {
         "\t\tif curBots < 0 then curBots = 0 elseif curBots > 7 then curBots = 7 end\r\n"
         "\t\tSetSelectedItem(AIBots, curBots + 1)\r\n"
         "\t\tSetEnabled(AIBots, true)\r\n"
+        "\tend\r\n"
+        "\tif AISkill and OptionItems[AISkill] then\r\n"
+        "\t\tlocal curSkill = FO2MP_GetBotSkill and FO2MP_GetBotSkill() or 2\r\n"
+        "\t\tif curSkill < 1 then curSkill = 1 elseif curSkill > 4 then curSkill = 4 end\r\n"
+        "\t\tSetSelectedItem(AISkill, curSkill)\r\n"
+        "\t\tSetEnabled(AISkill, true)\r\n"
         "\tend");
 
     ok &= ReplaceFirst(
@@ -924,9 +986,47 @@ bool PatchMultiplayerCreateGame(std::string& src) {
         "info.DerbyDamageLevel\t= GetSelectedItemValue(DerbyDamageLevel)\r\n"
         "\tif AIBots and FO2MP_SetDesiredBots then\r\n"
         "\t\tFO2MP_SetDesiredBots(GetSelectedItemValue(AIBots))\r\n"
+        "\tend\r\n"
+        "\tif AISkill and FO2MP_SetBotSkill then\r\n"
+        "\t\tFO2MP_SetBotSkill(GetSelectedItemValue(AISkill))\r\n"
         "\tend");
 
     return ok;
+}
+
+bool PatchHandicapBed(std::string& src) {
+    // Runs in a data-loader lua_State (may not have math/table stdlibs), so use pure Lua 5.0 only.
+    src.append(
+        "\r\n-- FO2MP: apply chosen multiplayer AI skill to Levels[1]\r\n"
+        "if FO2MP_IsMultiplayer and FO2MP_IsMultiplayer() and Levels and Levels[1] then\r\n"
+        "\tlocal n = 0\r\n"
+        "\twhile Levels[n + 1] ~= nil do n = n + 1 end\r\n"
+        "\tlocal sk = FO2MP_GetBotSkill and FO2MP_GetBotSkill() or 2\r\n"
+        "\tlocal srcIdx = 1\r\n"
+        "\tif sk == 2 then\r\n"
+        "\t\twhile srcIdx * 2 < n do srcIdx = srcIdx + 1 end\r\n"
+        "\telseif sk >= 3 then\r\n"
+        "\t\tsrcIdx = n\r\n"
+        "\tend\r\n"
+        "\tlocal dst = Levels[srcIdx]\r\n"
+        "\tif dst then\r\n"
+        "\t\tif sk == 1 then\r\n"
+        "\t\t\tif dst.HandicapProfileSpeedLimit then dst.HandicapProfileSpeedLimit = dst.HandicapProfileSpeedLimit * 0.85 end\r\n"
+        "\t\t\tif dst.CatchUpProfileRange then dst.CatchUpProfileRange = dst.CatchUpProfileRange * 0.60 end\r\n"
+        "\t\t\tif dst.HandicapProfileRange then dst.HandicapProfileRange = dst.HandicapProfileRange * 1.40 end\r\n"
+        "\t\telseif sk == 3 then\r\n"
+        "\t\t\tif dst.HandicapProfileSpeedLimit and dst.HandicapProfileSpeedLimit < 0.98 then dst.HandicapProfileSpeedLimit = 0.98 end\r\n"
+        "\t\t\tif dst.HandicapProfileRange then dst.HandicapProfileRange = dst.HandicapProfileRange * 0.45 end\r\n"
+        "\t\t\tif dst.CatchUpProfileRange then dst.CatchUpProfileRange = dst.CatchUpProfileRange * 1.25 end\r\n"
+        "\t\telseif sk == 4 then\r\n"
+        "\t\t\tif dst.HandicapProfileSpeedLimit then dst.HandicapProfileSpeedLimit = 1.0 end\r\n"
+        "\t\t\tif dst.HandicapProfileRange then dst.HandicapProfileRange = 0.0 end\r\n"
+        "\t\t\tif dst.CatchUpProfileRange then dst.CatchUpProfileRange = dst.CatchUpProfileRange * 1.50 end\r\n"
+        "\t\tend\r\n"
+        "\t\tLevels[1] = dst\r\n"
+        "\tend\r\n"
+        "end\r\n");
+    return true;
 }
 
 static const char* kLuaBotSyncSnippet = R"FO2LUA(
@@ -1185,8 +1285,9 @@ int __cdecl Hook_lua_load(lua_State* L, lua_Reader reader, void* data, const cha
         const bool isChangeOpts = EndsWith(lower, "lobbychangeoptions.bed");
         const bool isCreateGame = EndsWith(lower, "multiplayercreategame.bed");
         const bool isLobby = EndsWith(lower, "multiplayerlobby.bed");
+        const bool isHandicap = EndsWith(lower, "handicap.bed");
 
-        if (isChangeOpts || isCreateGame || isLobby) {
+        if (isChangeOpts || isCreateGame || isLobby || isHandicap) {
             std::string src;
             for (;;) {
                 size_t chunkSize = 0;
@@ -1204,6 +1305,10 @@ int __cdecl Hook_lua_load(lua_State* L, lua_Reader reader, void* data, const cha
                 patched = PatchMultiplayerCreateGame(src);
             } else if (isLobby) {
                 patched = PatchMultiplayerLobby(src);
+            } else if (isHandicap) {
+                patched = PatchHandicapBed(src);
+                LogInfo("[BOTS] Patched handicap.bed for MP (skill=%d, bytes=%u)",
+                        g_desiredBotSkill, static_cast<unsigned>(src.size()));
             }
 
             LogInfo("[BOTS] lua_load '%s' (state=%p): bytes=%u patched=%d",
