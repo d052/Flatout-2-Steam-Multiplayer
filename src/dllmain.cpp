@@ -17,13 +17,13 @@ namespace {
 
 HANDLE g_initThread = nullptr;
 PVOID g_vehHandle = nullptr;
-std::atomic<bool> g_crashLogged{false};
+std::atomic<int> g_crashLogCount{0};
 
 void LogCrashDetails(const char* kind, EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
         return;
     }
-    if (g_crashLogged.exchange(true)) {
+    if (g_crashLogCount.fetch_add(1) >= 4) {
         return;
     }
 
@@ -60,6 +60,47 @@ void LogCrashDetails(const char* kind, EXCEPTION_POINTERS* ep) {
     if (VirtualQuery(sp, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
         fo2mp::LogInfo("[CRASH] Stack[0..7]: %08X %08X %08X %08X %08X %08X %08X %08X",
                        sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7]);
+        // Scan stack for FlatOut2.exe / WINMM.dll return addresses
+        const uintptr_t stackEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const size_t maxDwords = (stackEnd > ctx->Esp) ? ((stackEnd - ctx->Esp) / 4) : 0;
+        const size_t scanLimit = maxDwords < 128 ? maxDwords : 128;
+        char traceBuf[512] = {};
+        size_t pos = 0;
+        int found = 0;
+        for (size_t i = 0; i < scanLimit && found < 16; ++i) {
+            uint32_t val = sp[i];
+            if (val >= 0x00401000u && val < 0x00652000u) {
+                int n = snprintf(traceBuf + pos, sizeof(traceBuf) - pos, " [+%02X]=%08X",
+                                 static_cast<unsigned>(i * 4), val);
+                if (n > 0 && pos + static_cast<size_t>(n) < sizeof(traceBuf)) {
+                    pos += static_cast<size_t>(n);
+                }
+                ++found;
+            }
+        }
+        if (found > 0) {
+            fo2mp::LogInfo("[CRASH] FO2 stack refs:%s", traceBuf);
+        }
+        // Walk EBP frame chain
+        uint32_t frame = ctx->Ebp;
+        char ebpBuf[512] = {};
+        size_t ebpPos = 0;
+        for (int f = 0; f < 10 && frame >= ctx->Esp && frame + 8 <= stackEnd && (frame & 3) == 0; ++f) {
+            const auto* fp = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(frame));
+            uint32_t nextFrame = fp[0];
+            uint32_t retAddr = fp[1];
+            int n = snprintf(ebpBuf + ebpPos, sizeof(ebpBuf) - ebpPos, " %08X", retAddr);
+            if (n > 0 && ebpPos + static_cast<size_t>(n) < sizeof(ebpBuf)) {
+                ebpPos += static_cast<size_t>(n);
+            }
+            if (nextFrame <= frame) {
+                break;
+            }
+            frame = nextFrame;
+        }
+        if (ebpPos > 0) {
+            fo2mp::LogInfo("[CRASH] EBP chain:%s", ebpBuf);
+        }
     }
 #endif
 }
@@ -72,7 +113,11 @@ LONG CALLBACK FatalVehHandler(EXCEPTION_POINTERS* ep) {
             code == EXCEPTION_ILLEGAL_INSTRUCTION ||
             code == EXCEPTION_STACK_OVERFLOW ||
             code == EXCEPTION_ARRAY_BOUNDS_EXCEEDED ||
-            code == EXCEPTION_PRIV_INSTRUCTION) {
+            code == EXCEPTION_PRIV_INSTRUCTION ||
+            code == 0xC0000374u || // STATUS_HEAP_CORRUPTION
+            code == 0xC0000409u || // STATUS_STACK_BUFFER_OVERRUN
+            code == 0xC0000025u || // STATUS_NONCONTINUABLE_EXCEPTION
+            code == 0xC0000026u) { // STATUS_INVALID_DISPOSITION
             LogCrashDetails("VEH", ep);
         }
     }
@@ -125,6 +170,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID) {
             return FALSE;
         }
         if (IsFlatOut2Process()) {
+            fo2mp::InstallEarlySlotPatches();
             g_initThread = CreateThread(nullptr, 0, InitModThread, nullptr, 0, nullptr);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {

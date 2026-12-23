@@ -246,6 +246,11 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
         if (lobby.inRace) {
             prefix += "[IN RACE] ";
         }
+        if (lobby.botCount > 0) {
+            char bbuf[24] = {};
+            _snprintf_s(bbuf, sizeof(bbuf), _TRUNCATE, "[%d BOT] ", lobby.botCount);
+            prefix += bbuf;
+        }
         val = prefix + baseName;
         if (val.size() > 48) {
             val.resize(48);
@@ -253,7 +258,9 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
         return val;
     }
     if (k == "numplayers") {
-        return std::to_string((std::max)(1, lobby.memberCount));
+        int qrNum = !val.empty() ? std::atoi(val.c_str()) : 0;
+        int total = (std::max)((std::max)(1, lobby.memberCount + lobby.botCount), qrNum);
+        return std::to_string(total);
     }
     if (k == "maxplayers") {
         int maxPlayers = !val.empty() ? std::atoi(val.c_str()) : lobby.maxMembers;
@@ -431,8 +438,8 @@ std::vector<uint8_t> BuildSb2ResponsePacket(const uint8_t* req, int reqLen) {
 
     size_t serverCount = 0;
     for (const auto& lobby : lobbies) {
-        if (lobby.hostSteamId == 0 || lobby.virtualIpNet == 0) {
-            continue;
+        if (lobby.hostSteamId == 0 || lobby.virtualIpNet == 0 || lobby.qr2Fields.empty()) {
+            continue; // Skip LAN-only lobbies in Online (GameSpy) server browser
         }
         std::string qrChecksum = FindQr2Field(lobby, "datachecksum");
         if (!wantChecksum.empty() && !qrChecksum.empty() && qrChecksum != wantChecksum) {
@@ -994,6 +1001,11 @@ int WSAAPI Hook_bind(SOCKET s, const sockaddr* name, int namelen) {
                 std::lock_guard<std::mutex> lock(g_stateMutex);
                 g_gameSockets[s] = port;
             }
+            // 15-slot races deliver ~2x more car-state packets via loopback injection;
+            // enlarge buffers so bursts are never silently dropped by the default 64 KB.
+            int bufSize = 1024 * 1024;
+            setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
+            setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
             char addrStr[64] = {};
             FormatAddr(name, namelen, addrStr, sizeof(addrStr));
             LogInfo("Game socket bound: s=0x%p port=%u addr=%s", reinterpret_cast<void*>(s), port, addrStr);
