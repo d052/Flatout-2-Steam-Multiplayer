@@ -19,6 +19,8 @@ add_library(winmm SHARED
     src/logger.h
     src/steam_bridge.cpp
     src/steam_bridge.h
+    src/update_checker.cpp
+    src/update_checker.h
     src/winmm_proxy.cpp
     src/winmm_proxy.h
     src/winmm_proxy.def
@@ -43,6 +45,7 @@ target_compile_options(winmm PRIVATE
 target_link_libraries(winmm PRIVATE
     minhook
     ws2_32
+    winhttp
 )
 
 set_target_properties(winmm PROPERTIES

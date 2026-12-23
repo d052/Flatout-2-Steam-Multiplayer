@@ -88,6 +88,8 @@ std::thread g_sb2CapThread;
 std::thread g_qr2Thread;
 SOCKET g_sb2ListenSock = INVALID_SOCKET;
 SOCKET g_qr2ListenSock = INVALID_SOCKET;
+std::atomic<uint16_t> g_sb2BoundPort{0};
+std::atomic<bool> g_qr2ServerBound{false};
 
 uint8_t EnctypexFunc5(uint8_t table[256], int limit, const uint8_t* key, int keyLen, int* n1, uint8_t* n2) {
     if (limit <= 0) {
@@ -244,6 +246,11 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
         if (lobby.inRace) {
             prefix += "[IN RACE] ";
         }
+        if (lobby.botCount > 0) {
+            char bbuf[24] = {};
+            _snprintf_s(bbuf, sizeof(bbuf), _TRUNCATE, "[%d BOT] ", lobby.botCount);
+            prefix += bbuf;
+        }
         val = prefix + baseName;
         if (val.size() > 48) {
             val.resize(48);
@@ -251,7 +258,9 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
         return val;
     }
     if (k == "numplayers") {
-        return std::to_string((std::max)(1, lobby.memberCount));
+        int qrNum = !val.empty() ? std::atoi(val.c_str()) : 0;
+        int total = (std::max)((std::max)(1, lobby.memberCount + lobby.botCount), qrNum);
+        return std::to_string(total);
     }
     if (k == "maxplayers") {
         int maxPlayers = !val.empty() ? std::atoi(val.c_str()) : lobby.maxMembers;
@@ -429,8 +438,8 @@ std::vector<uint8_t> BuildSb2ResponsePacket(const uint8_t* req, int reqLen) {
 
     size_t serverCount = 0;
     for (const auto& lobby : lobbies) {
-        if (lobby.hostSteamId == 0 || lobby.virtualIpNet == 0) {
-            continue;
+        if (lobby.hostSteamId == 0 || lobby.virtualIpNet == 0 || lobby.qr2Fields.empty()) {
+            continue; // Skip LAN-only lobbies in Online (GameSpy) server browser
         }
         std::string qrChecksum = FindQr2Field(lobby, "datachecksum");
         if (!wantChecksum.empty() && !qrChecksum.empty() && qrChecksum != wantChecksum) {
@@ -546,10 +555,22 @@ void Sb2CaptureThreadProc() {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(28910);
     if (g_orig_bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        LogInfo("SB2 master bind(127.0.0.1:28910) failed: %d", WSAGetLastError());
-        g_orig_closesocket(srv);
-        WSACleanup();
-        return;
+        int err28910 = WSAGetLastError();
+        addr.sin_port = 0;
+        if (g_orig_bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            LogInfo("SB2 master bind(127.0.0.1:28910) failed (%d) and ephemeral fallback failed (%d)",
+                    err28910, WSAGetLastError());
+            g_orig_closesocket(srv);
+            WSACleanup();
+            return;
+        }
+        LogInfo("SB2 master port 28910 busy (%d); using ephemeral loopback port fallback.", err28910);
+    }
+    sockaddr_in boundAddr{};
+    int boundLen = sizeof(boundAddr);
+    uint16_t boundPort = 28910;
+    if (getsockname(srv, reinterpret_cast<sockaddr*>(&boundAddr), &boundLen) == 0) {
+        boundPort = ntohs(boundAddr.sin_port);
     }
     if (listen(srv, 4) != 0) {
         LogInfo("SB2 master listen() failed: %d", WSAGetLastError());
@@ -558,7 +579,8 @@ void Sb2CaptureThreadProc() {
         return;
     }
     g_sb2ListenSock = srv;
-    LogInfo("SB2 Steam master server ready on 127.0.0.1:28910");
+    g_sb2BoundPort.store(boundPort);
+    LogInfo("SB2 Steam master server ready on 127.0.0.1:%u", static_cast<unsigned>(boundPort));
 
     while (g_sb2CapRunning.load()) {
         fd_set rfds;
@@ -610,6 +632,7 @@ void Sb2CaptureThreadProc() {
         g_orig_closesocket(cli);
     }
 
+    g_sb2BoundPort.store(0);
     g_sb2ListenSock = INVALID_SOCKET;
     g_orig_closesocket(srv);
     WSACleanup();
@@ -638,12 +661,15 @@ void Qr2ServerThreadProc() {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(27900);
     if (g_orig_bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        LogInfo("QR2 server bind(127.0.0.1:27900) failed: %d", WSAGetLastError());
+        LogInfo("QR2 server bind(127.0.0.1:27900) failed (%d); falling back to inline sendto responder.",
+                WSAGetLastError());
+        g_qr2ServerBound.store(false);
         g_orig_closesocket(srv);
         WSACleanup();
         return;
     }
     g_qr2ListenSock = srv;
+    g_qr2ServerBound.store(true);
     LogInfo("QR2 local responder ready on 127.0.0.1:27900");
 
     while (g_sb2CapRunning.load()) {
@@ -673,6 +699,7 @@ void Qr2ServerThreadProc() {
         }
     }
 
+    g_qr2ServerBound.store(false);
     g_qr2ListenSock = INVALID_SOCKET;
     g_orig_closesocket(srv);
     WSACleanup();
@@ -884,6 +911,48 @@ bool HandleOutgoingGamePacket(SOCKET s, bool isGameSocket, uint16_t boundPortHos
     // 1b) GameSpy QR2 heartbeats & available checks to local responder (127.0.0.1:27900)
     if (destIpHost == INADDR_LOOPBACK && destPortHost == 27900) {
         SteamBridge::Instance().OnHostQr2Heartbeat(data, len);
+        if (!g_qr2ServerBound.load()) {
+            // Port 27900 was busy/unavailable: reply inline from an ephemeral loopback
+            // socket so QR2 never hits the 60s "No challenge value" lobby timeout.
+            if (len >= 5) {
+                uint8_t msgType = data[0];
+                bool isKeepaliveEcho = (msgType == 0x09 && len == 7);
+                if (!isKeepaliveEcho && (msgType == 0x09 || msgType == 0x03 || msgType == 0x01 || msgType == 0x08)) {
+                    uint16_t qrLocalPort = 0;
+                    sockaddr_in bound{};
+                    int boundLen = sizeof(bound);
+                    if (getsockname(s, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
+                        qrLocalPort = ntohs(bound.sin_port);
+                    }
+                    if (qrLocalPort == 0 && g_orig_bind) {
+                        sockaddr_in anyAddr{};
+                        anyAddr.sin_family = AF_INET;
+                        anyAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+                        anyAddr.sin_port = 0;
+                        g_orig_bind(s, reinterpret_cast<const sockaddr*>(&anyAddr), sizeof(anyAddr));
+                        boundLen = sizeof(bound);
+                        if (getsockname(s, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
+                            qrLocalPort = ntohs(bound.sin_port);
+                        }
+                    }
+                    if (qrLocalPort != 0) {
+                        SOCKET replySock = INVALID_SOCKET;
+                        {
+                            std::lock_guard<std::mutex> lock(g_stateMutex);
+                            if (g_qr2ClientReplySock == INVALID_SOCKET) {
+                                g_qr2ClientReplySock = CreateLoopbackSenderSocket(nullptr);
+                            }
+                            replySock = g_qr2ClientReplySock;
+                        }
+                        if (replySock != INVALID_SOCKET) {
+                            uint8_t ack[7] = {0xFE, 0xFD, 0x09, data[1], data[2], data[3], data[4]};
+                            RawSendLoopback(replySock, qrLocalPort, ack, sizeof(ack));
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         return false; // let packet reach Qr2ServerThreadProc on 127.0.0.1:27900
     }
 
@@ -932,6 +1001,11 @@ int WSAAPI Hook_bind(SOCKET s, const sockaddr* name, int namelen) {
                 std::lock_guard<std::mutex> lock(g_stateMutex);
                 g_gameSockets[s] = port;
             }
+            // 15-slot races deliver ~2x more car-state packets via loopback injection;
+            // enlarge buffers so bursts are never silently dropped by the default 64 KB.
+            int bufSize = 1024 * 1024;
+            setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
+            setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
             char addrStr[64] = {};
             FormatAddr(name, namelen, addrStr, sizeof(addrStr));
             LogInfo("Game socket bound: s=0x%p port=%u addr=%s", reinterpret_cast<void*>(s), port, addrStr);
@@ -960,6 +1034,14 @@ int WSAAPI Hook_connect(SOCKET s, const sockaddr* name, int namelen) {
             LogInfo("Virtual connect(s=0x%p -> %s) intercepted.", reinterpret_cast<void*>(s), addrStr);
             WSASetLastError(0);
             return 0;
+        }
+        if (sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && ntohs(sin->sin_port) == 28910) {
+            uint16_t boundPort = g_sb2BoundPort.load();
+            if (boundPort != 0 && boundPort != 28910) {
+                sockaddr_in redirected = *sin;
+                redirected.sin_port = htons(boundPort);
+                return g_orig_connect(s, reinterpret_cast<const sockaddr*>(&redirected), sizeof(redirected));
+            }
         }
     }
     return g_orig_connect(s, name, namelen);

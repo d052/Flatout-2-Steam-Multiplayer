@@ -14,6 +14,7 @@ struct DiscoveredLobbyInfo {
     std::string roomName;
     int pingMs = -1;
     int memberCount = 1;
+    int botCount = 0;
     int maxMembers = 8;
     bool inRace = false;
     std::vector<std::pair<std::string, std::string>> qr2Fields;
@@ -49,6 +50,9 @@ public:
     // Called from Session hooks to publish whether the host is currently racing (not joinable in lobby)
     void SetHostInRace(bool inRace);
 
+    // Called from bot manager to publish active AI bot count in the host's lobby
+    void SetHostBotCount(int botCount);
+
     // Called when FlatOut2.exe broadcasts a 36-byte FO14 search query
     void OnClientDiscoveryQuery(const uint8_t* token8);
 
@@ -69,6 +73,7 @@ public:
 
     // Snapshot for UI / diagnostics / Online SB2 master server
     void RequestLobbyRefresh();
+    bool GetMenuOnlineStats(int* outOnlineRooms, int* outOnlinePlayers, int* outLanRooms, int* outLanPlayers, bool* outReady);
     std::vector<DiscoveredLobbyInfo> RefreshOnlineLobbiesAndSnapshot(uint32_t maxWaitMs);
     std::vector<DiscoveredLobbyInfo> GetDiscoveredLobbiesSnapshot();
     std::vector<LobbyPlayerInfo> GetLobbyPlayersSnapshot();
