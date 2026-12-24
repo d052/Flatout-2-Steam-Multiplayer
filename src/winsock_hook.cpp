@@ -79,6 +79,9 @@ std::unordered_set<SOCKET> g_extraGameSockets;    // non-Steam sockets created d
 std::unordered_map<SOCKET, VirtualDest> g_connectedVirtual; // connect()ed virtual peer sockets
 std::unordered_map<SOCKET, VirtualDest> g_ephemeralQueryPeers; // ephemeral UDP socket -> virtual peer
 SOCKET g_qr2ClientReplySock = INVALID_SOCKET;
+SOCKET g_qr2MasterReplySock = INVALID_SOCKET;
+std::atomic<uint16_t> g_qr2MasterReplyPortHost{0};
+std::string g_localDataChecksum;
 std::unordered_map<LPWSAOVERLAPPED, PendingRecv> g_pendingRecvs;
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<int> g_onlineTraceBudget{16};
@@ -242,6 +245,15 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
             char pbuf[24] = {};
             _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, "[%dms] ", lobby.pingMs);
             prefix += pbuf;
+        }
+        std::string localChecksum;
+        {
+            std::lock_guard<std::mutex> lock(g_stateMutex);
+            localChecksum = g_localDataChecksum;
+        }
+        std::string roomChecksum = FindQr2Field(lobby, "datachecksum");
+        if (!localChecksum.empty() && !roomChecksum.empty() && roomChecksum != localChecksum) {
+            prefix += "[mode] ";
         }
         if (lobby.inRace) {
             prefix += "[IN RACE] ";
@@ -412,6 +424,10 @@ std::vector<uint8_t> BuildSb2ResponsePacket(const uint8_t* req, int reqLen) {
 
     auto lobbies = SteamBridge::Instance().RefreshOnlineLobbiesAndSnapshot(1500);
     std::string wantChecksum = ExtractFilterEqValue(filter, "datachecksum='");
+    if (!wantChecksum.empty()) {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        g_localDataChecksum = wantChecksum;
+    }
     bool requireNoPassword = (filter.find("password=0") != std::string::npos);
     bool requireNotFull = (filter.find("numplayers < maxplayers") != std::string::npos);
 
@@ -439,23 +455,33 @@ std::vector<uint8_t> BuildSb2ResponsePacket(const uint8_t* req, int reqLen) {
     size_t serverCount = 0;
     for (const auto& lobby : lobbies) {
         if (lobby.hostSteamId == 0 || lobby.virtualIpNet == 0 || lobby.qr2Fields.empty()) {
+            LogInfo("SB2-Skip room=\"%s\" host=%llu reason=lan_only(qr2=%zu)",
+                    lobby.roomName.c_str(),
+                    static_cast<unsigned long long>(lobby.hostSteamId),
+                    lobby.qr2Fields.size());
             continue; // Skip LAN-only lobbies in Online (GameSpy) server browser
         }
         std::string qrChecksum = FindQr2Field(lobby, "datachecksum");
-        if (!wantChecksum.empty() && !qrChecksum.empty() && qrChecksum != wantChecksum) {
-            continue;
+        bool isModded = (!wantChecksum.empty() && !qrChecksum.empty() && qrChecksum != wantChecksum);
+        if (isModded) {
+            LogInfo("SB2-Modded room=\"%s\" host=%llu (room=%s want=%s)",
+                    lobby.roomName.c_str(),
+                    static_cast<unsigned long long>(lobby.hostSteamId),
+                    qrChecksum.c_str(), wantChecksum.c_str());
         }
         std::string qrPass = FindQr2Field(lobby, "password");
         if (requireNoPassword && !qrPass.empty() && qrPass != "0") {
+            LogInfo("SB2-Skip room=\"%s\" host=%llu reason=password(val=%s)",
+                    lobby.roomName.c_str(),
+                    static_cast<unsigned long long>(lobby.hostSteamId),
+                    qrPass.c_str());
             continue;
         }
         std::string qrMax = FindQr2Field(lobby, "maxplayers");
         int maxPlayers = !qrMax.empty() ? std::atoi(qrMax.c_str()) : lobby.maxMembers;
         if (maxPlayers <= 0) maxPlayers = 8;
         int curPlayers = std::max(1, lobby.memberCount);
-        if (requireNotFull && curPlayers >= maxPlayers) {
-            continue;
-        }
+        (void)requireNotFull; // Always show full lobbies in browser list
 
         // flags: 0x40 (HAS_KEYS_FLAG) | 0x10 (HAS_NONSTANDARD_PORT_FLAG) | 0x01 (UNSOLICITED_UDP_FLAG)
         plain.push_back(0x51);
@@ -468,13 +494,16 @@ std::vector<uint8_t> BuildSb2ResponsePacket(const uint8_t* req, int reqLen) {
             std::string val = FindQr2Field(lobby, f.c_str());
             if (f == "hostname") {
                 std::string baseName = !val.empty() ? val : (!lobby.roomName.empty() ? lobby.roomName : "FO2 Room");
+                std::string prefix;
                 if (lobby.pingMs >= 0) {
                     char pbuf[24] = {};
                     _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, "[%dms] ", lobby.pingMs);
-                    val = std::string(pbuf) + baseName;
-                } else {
-                    val = baseName;
+                    prefix += pbuf;
                 }
+                if (isModded) {
+                    prefix += "[mode] ";
+                }
+                val = prefix + baseName;
                 if (val.size() > 48) val.resize(48);
             } else if (f == "numplayers") {
                 val = std::to_string(curPlayers);
@@ -827,7 +856,23 @@ bool IsVirtualIpNet(uint32_t ipNet) {
 
 // Returns true if the packet was handled/consumed by our bridge and should NOT go to real Winsock.
 bool HandleOutgoingGamePacket(SOCKET s, bool isGameSocket, uint16_t boundPortHost, const sockaddr* to, int tolen, const uint8_t* data, int len) {
-    if (!to || tolen < static_cast<int>(sizeof(sockaddr_in)) || to->sa_family != AF_INET || !data || len <= 0) {
+    if (!data || len <= 0) {
+        return false;
+    }
+
+    // 0) Host advertisement reply (opcode data[22] == 0x19; data[23] is variable sub-packet length
+    //    depending on UTF-16LE room name length — e.g. 0x43 only for 5-char names, 0x4D for 10-char!).
+    //    Checked before validating `to` so even `-host` command-line (where FlatOut2.exe 0x004E4B00
+    //    leaves `to` uninitialized on stack) still captures and consumes our FO2MP001 probe reply.
+    if (isGameSocket && len >= 40 && std::memcmp(data + 10, "FO14", 4) == 0 && data[22] == 0x19) {
+        static constexpr uint8_t kProbeToken[8] = {'F', 'O', '2', 'M', 'P', '0', '0', '1'};
+        if (std::memcmp(data + 28, kProbeToken, 8) == 0) {
+            SteamBridge::Instance().OnHostAdvertisementCaptured(data, len);
+            return true;
+        }
+    }
+
+    if (!to || tolen < static_cast<int>(sizeof(sockaddr_in)) || to->sa_family != AF_INET) {
         return false;
     }
 
@@ -939,10 +984,12 @@ bool HandleOutgoingGamePacket(SOCKET s, bool isGameSocket, uint16_t boundPortHos
                     SOCKET replySock = INVALID_SOCKET;
                     {
                         std::lock_guard<std::mutex> lock(g_stateMutex);
-                        if (g_qr2ClientReplySock == INVALID_SOCKET) {
-                            g_qr2ClientReplySock = CreateLoopbackSenderSocket(nullptr);
+                        if (g_qr2MasterReplySock == INVALID_SOCKET) {
+                            uint16_t masterPort = 0;
+                            g_qr2MasterReplySock = CreateLoopbackSenderSocket(&masterPort);
+                            g_qr2MasterReplyPortHost.store(masterPort);
                         }
-                        replySock = g_qr2ClientReplySock;
+                        replySock = g_qr2MasterReplySock;
                     }
                     if (replySock != INVALID_SOCKET) {
                         uint8_t ack[7] = {0xFE, 0xFD, 0x09, data[1], data[2], data[3], data[4]};
@@ -976,18 +1023,9 @@ bool HandleOutgoingGamePacket(SOCKET s, bool isGameSocket, uint16_t boundPortHos
 
     // 2) Broadcast 255.255.255.255
     if (destIpHost == 0xFFFFFFFFu) {
-        if (destPortHost == 23757 && len >= 36 && std::memcmp(data + 10, "FO14", 4) == 0) {
-            uint16_t msgType = static_cast<uint16_t>(data[22]) | (static_cast<uint16_t>(data[23]) << 8);
-            // Host advertisement reply (0x4319)
-            if (msgType == 0x4319) {
-                static constexpr uint8_t kProbeToken[8] = {'F', 'O', '2', 'M', 'P', '0', '0', '1'};
-                if (std::memcmp(data + 28, kProbeToken, 8) == 0) {
-                    SteamBridge::Instance().OnHostAdvertisementCaptured(data, len);
-                    return true;
-                }
-            }
-            // Client discovery query (0x0C18)
-            if (msgType == 0x0C18 && len == 36) {
+        if (destPortHost == 23757 && len == 36 && std::memcmp(data + 10, "FO14", 4) == 0) {
+            // Client discovery query (opcode 0x18, fixed sub-length 0x0C)
+            if (data[22] == 0x18 && data[23] == 0x0C) {
                 SteamBridge::Instance().OnClientDiscoveryQuery(data + 28);
                 return false;
             }
@@ -1321,6 +1359,16 @@ int WSAAPI Hook_recvfrom(SOCKET s, char* buf, int len, int flags, sockaddr* from
             RewriteFromAddressIfInjected(boundPort, 0, 0, from, fromlen);
         } else if (GetEphemeralQueryPeer(s, &ephemIpNet, &ephemPortHost)) {
             RewriteFromAddressIfInjected(0, ephemIpNet, ephemPortHost, from, fromlen);
+        } else if (from && fromlen && *fromlen >= static_cast<int>(sizeof(sockaddr_in)) &&
+                   from->sa_family == AF_INET) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(from);
+            uint16_t masterPort = g_qr2MasterReplyPortHost.load();
+            if (masterPort != 0 &&
+                sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+                ntohs(sin->sin_port) == masterPort) {
+                // GSIACAvailableCheck (0x005E4F4D) verifies from.sin_port == htons(27900)
+                sin->sin_port = htons(27900);
+            }
         }
     }
     WSASetLastError(err);
@@ -1475,6 +1523,11 @@ void RemoveWinsockHooks() {
             g_orig_closesocket(g_qr2ClientReplySock);
             g_qr2ClientReplySock = INVALID_SOCKET;
         }
+        if (g_qr2MasterReplySock != INVALID_SOCKET && g_orig_closesocket) {
+            g_orig_closesocket(g_qr2MasterReplySock);
+            g_qr2MasterReplySock = INVALID_SOCKET;
+        }
+        g_qr2MasterReplyPortHost.store(0);
         g_ephemeralQueryPeers.clear();
     }
     if (g_sb2CapThread.joinable()) {

@@ -227,15 +227,17 @@ std::vector<uint8_t> BuildClientDiscoveryPacket(
 
     std::vector<uint8_t> prefix = BuildUtf16RoomPrefix(pingMs, inRace);
     if (!prefix.empty() && FindAdvRoomNameEnd(pkt) != 0) {
-        std::vector<uint8_t> out;
-        out.reserve(pkt.size() + prefix.size());
-        out.insert(out.end(), pkt.begin(), pkt.begin() + 36);
-        out.insert(out.end(), prefix.begin(), prefix.end());
-        out.insert(out.end(), pkt.begin() + 36, pkt.end());
-        if (out.size() >= 2 && out.size() <= 1024) {
+        const size_t newSubLen = static_cast<size_t>(pkt[23]) + prefix.size();
+        if (newSubLen <= 250 && pkt.size() + prefix.size() <= 1024) {
+            std::vector<uint8_t> out;
+            out.reserve(pkt.size() + prefix.size());
+            out.insert(out.end(), pkt.begin(), pkt.begin() + 36);
+            out.insert(out.end(), prefix.begin(), prefix.end());
+            out.insert(out.end(), pkt.begin() + 36, pkt.end());
             uint16_t payloadLen = static_cast<uint16_t>(out.size() - 2);
             out[0] = static_cast<uint8_t>(payloadLen & 0xFF);
             out[1] = static_cast<uint8_t>((payloadLen >> 8) & 0xFF);
+            out[23] = static_cast<uint8_t>(newSubLen);
             pkt = std::move(out);
         }
     }
@@ -331,6 +333,8 @@ struct BridgeState {
     // Lobby slots (Host assigns slots 1..N)
     std::vector<uint64_t> slotOrder; // index 0 = slot 1 (host), index 1 = slot 2, ...
     std::vector<LobbyPlayerInfo> playersSnapshot;
+    std::deque<std::string> joinNotices;
+    std::unordered_map<uint64_t, DWORD> lastJoinNoticeMs;
     uint32_t myFo14SessionId = 0;
     DWORD lastPingSyncMs = 0;
     DWORD lastRttLogMs = 0;
@@ -377,6 +381,8 @@ void LeaveAndResetSessionLocked() {
     g_state.hostInRaceDirty = false;
     g_state.slotOrder.clear();
     g_state.playersSnapshot.clear();
+    g_state.joinNotices.clear();
+    g_state.lastJoinNoticeMs.clear();
     g_state.myFo14SessionId = 0;
     g_state.packetLogBudget = 40;
     g_state.joinLogCount = 0;
@@ -1471,6 +1477,36 @@ void ProcessConnectionEventsLocked() {
                     g_state.connToPeerIdx[ev.conn] = peerIdx;
                     LogInfo("SteamBridge: Accepted P2P connection from steamId=%llu (conn=%u)",
                             static_cast<unsigned long long>(remoteSteamId), ev.conn);
+                    if (g_state.isHosting && remoteSteamId != g_state.mySteamId) {
+                        DWORD nowMs = GetTickCount();
+                        auto nit = g_state.lastJoinNoticeMs.find(remoteSteamId);
+                        if (nit == g_state.lastJoinNoticeMs.end() || (nowMs - nit->second) >= 15000) {
+                            g_state.lastJoinNoticeMs[remoteSteamId] = nowMs;
+                            std::string rawName = "Player";
+                            if (g_state.friendsIf) {
+                                const char* pname = g_state.friendsIf->GetFriendPersonaName(CSteamID(remoteSteamId));
+                                if (pname && pname[0]) {
+                                    rawName = pname;
+                                }
+                            }
+                            std::string safeName;
+                            safeName.reserve(rawName.size());
+                            for (unsigned char ch : rawName) {
+                                if (ch >= 0x20 && ch <= 0x7E) {
+                                    safeName.push_back(static_cast<char>(ch));
+                                }
+                            }
+                            if (safeName.empty()) {
+                                safeName = "Player_" + std::to_string(remoteSteamId % 10000);
+                            }
+                            if (safeName.size() > 28) {
+                                safeName.resize(28);
+                            }
+                            if (g_state.joinNotices.size() < 16) {
+                                g_state.joinNotices.push_back("[FO2MP] " + safeName + " wants to join!");
+                            }
+                        }
+                    }
                 } else {
                     LogInfo("SteamBridge: AcceptConnection failed res=%d", static_cast<int>(res));
                     g_state.sockIf->CloseConnection(ev.conn, 0, "Accept failed", false);
@@ -2054,10 +2090,14 @@ std::vector<DiscoveredLobbyInfo> SteamBridge::RefreshOnlineLobbiesAndSnapshot(ui
 
     std::lock_guard<std::mutex> lock(g_state.mutex);
     std::vector<DiscoveredLobbyInfo> out;
-    out.reserve(g_state.discoveredLobbies.size());
+    out.reserve(g_state.discoveredLobbies.size() + 1);
+    bool selfIncluded = false;
     for (auto& e : g_state.discoveredLobbies) {
         if (e.info.hostSteamId != 0 && e.info.hostSteamId != g_state.mySteamId) {
             EnsurePeerLocked(e.info.hostSteamId, e.info.lobbyId, e.info.virtualIpNet);
+        }
+        if (e.info.hostSteamId == g_state.mySteamId && !e.info.qr2Fields.empty()) {
+            selfIncluded = true;
         }
         int ping = EstimatePingFromLocLocked(e.pingLocStr);
         if (ping >= 0) {
@@ -2065,6 +2105,27 @@ std::vector<DiscoveredLobbyInfo> SteamBridge::RefreshOnlineLobbiesAndSnapshot(ui
         }
         out.push_back(e.info);
     }
+
+    // Ensure the local Online Host's own room is always present for GameSpySession's 60-second
+    // SB2 `hostkey=...` self-check (0x00517DD1 -> 0x00518C70), even if Steam's RequestLobbyList
+    // index hasn't caught up yet or momentarily times out.
+    if (!selfIncluded && g_state.isHosting && !g_state.hostQr2Str.empty() && g_state.mySteamId != 0) {
+        DiscoveredLobbyInfo selfInfo{};
+        selfInfo.lobbyId = g_state.currentLobbyId != 0 ? g_state.currentLobbyId : g_state.mySteamId;
+        selfInfo.hostSteamId = g_state.mySteamId;
+        selfInfo.virtualIpNet = MakeVirtualIpNet(SubnetForLobby(selfInfo.lobbyId), 1);
+        selfInfo.roomName = !g_state.hostAdvBytes.empty()
+                                ? ExtractRoomNameUtf8(g_state.hostAdvBytes.data(), g_state.hostAdvBytes.size())
+                                : g_state.myPersonaName;
+        selfInfo.pingMs = 0;
+        selfInfo.memberCount = (std::max)(1, static_cast<int>(g_state.slotOrder.size()));
+        selfInfo.botCount = g_state.hostBotCount;
+        selfInfo.maxMembers = 16;
+        selfInfo.inRace = g_state.hostInRace;
+        ParseQr2KvText(g_state.hostQr2Str.c_str(), selfInfo.qr2Fields);
+        out.push_back(std::move(selfInfo));
+    }
+
     return out;
 }
 
@@ -2166,6 +2227,16 @@ int SteamBridge::GetCurrentLobbyPingMs() const {
         }
     }
     return -1;
+}
+
+std::string SteamBridge::PopJoinNotice() {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (g_state.joinNotices.empty()) {
+        return {};
+    }
+    std::string msg = std::move(g_state.joinNotices.front());
+    g_state.joinNotices.pop_front();
+    return msg;
 }
 
 } // namespace fo2mp

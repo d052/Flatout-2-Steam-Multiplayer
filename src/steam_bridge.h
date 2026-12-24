@@ -82,6 +82,7 @@ public:
     bool IsInLobby() const;
     std::string GetCurrentRoomName() const;
     int GetCurrentLobbyPingMs() const;
+    std::string PopJoinNotice();
 
 private:
     SteamBridge() = default;

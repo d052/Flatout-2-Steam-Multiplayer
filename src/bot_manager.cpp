@@ -69,6 +69,7 @@ constexpr uintptr_t kAddr_lua_tointeger              = 0x005B4350;
 constexpr uintptr_t kAddr_lua_toboolean              = 0x005B43B0;
 constexpr uintptr_t kAddr_lua_tolstring              = 0x005B4400;
 constexpr uintptr_t kAddr_lua_pushnumber             = 0x005B46A0;
+constexpr uintptr_t kAddr_lua_pushstring             = 0x005B4790;
 constexpr uintptr_t kAddr_lua_pushcclosure           = 0x005B48A0;
 constexpr uintptr_t kAddr_lua_pushboolean            = 0x005B49C0;
 constexpr uintptr_t kAddr_lua_setfield               = 0x005B4E70;
@@ -160,6 +161,7 @@ using fn_lua_tointeger_t    = int(__cdecl*)(lua_State*, int);
 using fn_lua_toboolean_t    = int(__cdecl*)(lua_State*, int);
 using fn_lua_tolstring_t    = const char*(__cdecl*)(lua_State*, int, size_t*);
 using fn_lua_pushnumber_t   = void(__cdecl*)(lua_State*, float);
+using fn_lua_pushstring_t   = void(__cdecl*)(lua_State*, const char*);
 using fn_lua_pushcclosure_t = void(__cdecl*)(lua_State*, lua_CFunction, int);
 using fn_lua_pushboolean_t  = void(__cdecl*)(lua_State*, int);
 using fn_lua_setfield_t     = void(__cdecl*)(lua_State*, int, const char*);
@@ -1698,6 +1700,15 @@ int __cdecl Lua_FO2MP_GetCurrentVersion(lua_State* L) {
     return 3;
 }
 
+int __cdecl Lua_FO2MP_PopJoinNotice(lua_State* L) {
+    std::string msg = SteamBridge::Instance().PopJoinNotice();
+    if (msg.empty()) {
+        return 0;
+    }
+    reinterpret_cast<fn_lua_pushstring_t>(kAddr_lua_pushstring)(L, msg.c_str());
+    return 1;
+}
+
 // Always register FO2MP_* globals on L without caching lua_State* pointers:
 // FlatOut 2 destroys and recreates the menu lua_State at the exact same heap address
 // when returning from a race/derby to the lobby, so pointer caching leaves FO2MP_* nil!
@@ -1713,6 +1724,7 @@ void RegisterAllLuaFunctions(lua_State* L) {
     RegisterLuaFunction(L, "FO2MP_GetOnlineStats", &Lua_FO2MP_GetOnlineStats);
     RegisterLuaFunction(L, "FO2MP_GetUpdateVersion", &Lua_FO2MP_GetUpdateVersion);
     RegisterLuaFunction(L, "FO2MP_GetCurrentVersion", &Lua_FO2MP_GetCurrentVersion);
+    RegisterLuaFunction(L, "FO2MP_PopJoinNotice", &Lua_FO2MP_PopJoinNotice);
     RegisterLuaFunction(L, "FO2MP_GetBotCount", &Lua_FO2MP_GetBotCount);
     RegisterLuaFunction(L, "FO2MP_AddBot", &Lua_FO2MP_AddBot);
     RegisterLuaFunction(L, "FO2MP_RemoveLastBot", &Lua_FO2MP_RemoveLastBot);
@@ -2415,7 +2427,16 @@ bool PatchMultiplayerLobby(std::string& src) {
     ok &= ReplaceFirst(
         src,
         "local sessionchanged = Session:HasSessionChanged()",
-        "if FO2MP_SyncBotsInLobby then FO2MP_SyncBotsInLobby(false) end\r\n\tlocal sessionchanged = Session:HasSessionChanged()");
+        "if FO2MP_SyncBotsInLobby then FO2MP_SyncBotsInLobby(false) end\r\n"
+        "\tif FO2MP_PopJoinNotice and Session and Session:IsHost() then\r\n"
+        "\t\tlocal _jn = FO2MP_PopJoinNotice()\r\n"
+        "\t\tif _jn and _jn ~= \"\" then\r\n"
+        "\t\t\tlocal _tc = Session:GetTextChat()\r\n"
+        "\t\t\tlocal _lp = Session:GetLocalPlayer(1)\r\n"
+        "\t\t\tif _tc and _lp then _tc:AddLocalLine(L(_jn), _lp.UId) end\r\n"
+        "\t\tend\r\n"
+        "\tend\r\n"
+        "\tlocal sessionchanged = Session:HasSessionChanged()");
 
     // 6. Expand lobby player list UI to show up to 15 slots when room has >8 slots
     if (g_slotExpansionActive.load()) {
