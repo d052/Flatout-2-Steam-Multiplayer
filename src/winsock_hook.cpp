@@ -908,52 +908,66 @@ bool HandleOutgoingGamePacket(SOCKET s, bool isGameSocket, uint16_t boundPortHos
         return true;
     }
 
-    // 1b) GameSpy QR2 heartbeats & available checks to local responder (127.0.0.1:27900)
+    // 1b) GameSpy QR2 heartbeats & available checks to local responder (127.0.0.1:27900).
+    // Always reply inline from an ephemeral loopback socket without binding fixed port 27900,
+    // avoiding SO_REUSEADDR hijacking and port-conflict timeouts on Windows.
     if (destIpHost == INADDR_LOOPBACK && destPortHost == 27900) {
         SteamBridge::Instance().OnHostQr2Heartbeat(data, len);
-        if (!g_qr2ServerBound.load()) {
-            // Port 27900 was busy/unavailable: reply inline from an ephemeral loopback
-            // socket so QR2 never hits the 60s "No challenge value" lobby timeout.
-            if (len >= 5) {
-                uint8_t msgType = data[0];
-                bool isKeepaliveEcho = (msgType == 0x09 && len == 7);
-                if (!isKeepaliveEcho && (msgType == 0x09 || msgType == 0x03 || msgType == 0x01 || msgType == 0x08)) {
-                    uint16_t qrLocalPort = 0;
-                    sockaddr_in bound{};
-                    int boundLen = sizeof(bound);
+        if (len >= 5) {
+            uint8_t msgType = data[0];
+            bool isKeepaliveEcho = (msgType == 0x09 && len == 7);
+            if (!isKeepaliveEcho && (msgType == 0x09 || msgType == 0x03 || msgType == 0x01 || msgType == 0x08)) {
+                uint16_t qrLocalPort = 0;
+                sockaddr_in bound{};
+                int boundLen = sizeof(bound);
+                if (getsockname(s, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
+                    qrLocalPort = ntohs(bound.sin_port);
+                }
+                if (qrLocalPort == 0 && g_orig_bind) {
+                    sockaddr_in anyAddr{};
+                    anyAddr.sin_family = AF_INET;
+                    anyAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+                    anyAddr.sin_port = 0;
+                    g_orig_bind(s, reinterpret_cast<const sockaddr*>(&anyAddr), sizeof(anyAddr));
+                    boundLen = sizeof(bound);
                     if (getsockname(s, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
                         qrLocalPort = ntohs(bound.sin_port);
                     }
-                    if (qrLocalPort == 0 && g_orig_bind) {
-                        sockaddr_in anyAddr{};
-                        anyAddr.sin_family = AF_INET;
-                        anyAddr.sin_addr.s_addr = htonl(INADDR_ANY);
-                        anyAddr.sin_port = 0;
-                        g_orig_bind(s, reinterpret_cast<const sockaddr*>(&anyAddr), sizeof(anyAddr));
-                        boundLen = sizeof(bound);
-                        if (getsockname(s, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
-                            qrLocalPort = ntohs(bound.sin_port);
+                }
+                static std::atomic<int> s_qr2LogBudget{5};
+                if (qrLocalPort != 0) {
+                    SOCKET replySock = INVALID_SOCKET;
+                    {
+                        std::lock_guard<std::mutex> lock(g_stateMutex);
+                        if (g_qr2ClientReplySock == INVALID_SOCKET) {
+                            g_qr2ClientReplySock = CreateLoopbackSenderSocket(nullptr);
                         }
+                        replySock = g_qr2ClientReplySock;
                     }
-                    if (qrLocalPort != 0) {
-                        SOCKET replySock = INVALID_SOCKET;
-                        {
-                            std::lock_guard<std::mutex> lock(g_stateMutex);
-                            if (g_qr2ClientReplySock == INVALID_SOCKET) {
-                                g_qr2ClientReplySock = CreateLoopbackSenderSocket(nullptr);
+                    if (replySock != INVALID_SOCKET) {
+                        uint8_t ack[7] = {0xFE, 0xFD, 0x09, data[1], data[2], data[3], data[4]};
+                        if (!RawSendLoopback(replySock, qrLocalPort, ack, sizeof(ack))) {
+                            if (s_qr2LogBudget.fetch_sub(1) > 0) {
+                                LogInfo("QR2 inline ACK FAILED to 127.0.0.1:%u (msg=0x%02X err=%d)",
+                                        static_cast<unsigned>(qrLocalPort), msgType, WSAGetLastError());
                             }
-                            replySock = g_qr2ClientReplySock;
+                        } else {
+                            static std::atomic<bool> s_qr2AckLogged{false};
+                            if (!s_qr2AckLogged.exchange(true)) {
+                                LogInfo("QR2 inline ACK sent to 127.0.0.1:%u (msg=0x%02X)",
+                                        static_cast<unsigned>(qrLocalPort), msgType);
+                            }
                         }
-                        if (replySock != INVALID_SOCKET) {
-                            uint8_t ack[7] = {0xFE, 0xFD, 0x09, data[1], data[2], data[3], data[4]};
-                            RawSendLoopback(replySock, qrLocalPort, ack, sizeof(ack));
-                        }
+                    } else if (s_qr2LogBudget.fetch_sub(1) > 0) {
+                        LogInfo("QR2 inline reply socket creation failed (err=%d)", WSAGetLastError());
                     }
+                } else if (s_qr2LogBudget.fetch_sub(1) > 0) {
+                    LogInfo("QR2 inline responder could not determine local port (msg=0x%02X err=%d)",
+                            msgType, WSAGetLastError());
                 }
             }
-            return true;
         }
-        return false; // let packet reach Qr2ServerThreadProc on 127.0.0.1:27900
+        return true;
     }
 
     if (!isGameSocket) {
@@ -1438,7 +1452,7 @@ bool InstallWinsockHooks() {
     LogInfo("Winsock bridge hooks installed (all_ok=%d).", ok ? 1 : 0);
     g_sb2CapRunning.store(true);
     g_sb2CapThread = std::thread(Sb2CaptureThreadProc);
-    g_qr2Thread = std::thread(Qr2ServerThreadProc);
+    LogInfo("QR2 inline responder enabled (no fixed port 27900 bind).");
     return true;
 }
 

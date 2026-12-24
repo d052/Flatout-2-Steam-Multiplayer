@@ -1621,7 +1621,12 @@ void MaybeProbeLocalHostLocked(DWORD nowMs) {
     }
     if (g_state.probeSock != INVALID_SOCKET) {
         g_state.lastProbeSentMs = nowMs;
-        RawSendLoopback(g_state.probeSock, 23757, kProbeQuery, sizeof(kProbeQuery));
+        if (!RawSendLoopback(g_state.probeSock, 23757, kProbeQuery, sizeof(kProbeQuery))) {
+            static int s_probeErrBudget = 5;
+            if (s_probeErrBudget-- > 0) {
+                LogInfo("SteamBridge: local host probe FAILED to 127.0.0.1:23757 (err=%d)", WSAGetLastError());
+            }
+        }
     }
 }
 
