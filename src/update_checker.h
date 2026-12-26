@@ -5,7 +5,7 @@ namespace fo2mp {
 // Current mod semantic version (bump on each release)
 constexpr int kModVersionMajor = 1;
 constexpr int kModVersionMinor = 2;
-constexpr int kModVersionPatch = 2;
+constexpr int kModVersionPatch = 3;
 
 // Starts a one-shot non-blocking background check against GitHub latest release.
 void StartUpdateCheckAsync();

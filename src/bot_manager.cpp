@@ -57,6 +57,7 @@ constexpr uintptr_t kAddr_Session_DeleteSession      = 0x004EEAB0;
 constexpr uintptr_t kAddr_Session_StartRace          = 0x004EF5E0;
 constexpr uintptr_t kAddr_Session_DeletePlayerByPtr  = 0x004F04D0;
 constexpr uintptr_t kAddr_ReplPlayer_Callback        = 0x004F34D0;
+constexpr uintptr_t kAddr_ReplPlayer_DisconnectPeer  = 0x004FAF20;
 constexpr uintptr_t kAddr_ReplList_Insert            = 0x004F5840;
 constexpr uintptr_t kAddr_Keyboard_EnqueueKeyEvent   = 0x00550350;
 
@@ -1125,6 +1126,7 @@ bool IsSupportedSteamFlatOut2() {
     static const uint8_t sig_session_update[6]   = {0x83, 0xEC, 0x40, 0x53, 0x8B, 0xD9};
     static const uint8_t sig_repl_insert[6]      = {0x83, 0xEC, 0x18, 0x53, 0x55, 0x8B};
     static const uint8_t sig_del_player[6]       = {0x53, 0x56, 0x8B, 0x74, 0x24, 0x0C};
+    static const uint8_t sig_rp_disconnect[6]    = {0x57, 0x8B, 0xF8, 0xF6, 0x87, 0x74};
     static const uint8_t sig_rsm_onevent[6]      = {0x56, 0x8B, 0x74, 0x24, 0x08, 0x57};
     static const uint8_t sig_rsm_update[6]       = {0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC};
     static const uint8_t sig_rsm_endrace[6]      = {0x83, 0xEC, 0x08, 0x56, 0x57, 0x8B};
@@ -1138,6 +1140,7 @@ bool IsSupportedSteamFlatOut2() {
            CheckBytes(kAddr_Session_Update, sig_session_update, sizeof(sig_session_update)) &&
            CheckBytes(kAddr_ReplList_Insert, sig_repl_insert, sizeof(sig_repl_insert)) &&
            CheckBytes(kAddr_Session_DeletePlayerByPtr, sig_del_player, sizeof(sig_del_player)) &&
+           CheckBytes(kAddr_ReplPlayer_DisconnectPeer, sig_rp_disconnect, sizeof(sig_rp_disconnect)) &&
            CheckBytes(kAddr_RaceScoreManager_OnEvent, sig_rsm_onevent, sizeof(sig_rsm_onevent)) &&
            CheckBytes(kAddr_RaceScoreManager_Update, sig_rsm_update, sizeof(sig_rsm_update)) &&
            CheckBytes(kAddr_RaceScoreManager_EndRace, sig_rsm_endrace, sizeof(sig_rsm_endrace)) &&
@@ -1467,6 +1470,38 @@ int AddBotInternal() {
     return idx1;
 }
 
+std::atomic<bool> g_removingBot{false};
+void(*g_orig_ReplPlayer_DisconnectPeer)() = nullptr;
+
+bool __stdcall ShouldSkipPeerDisconnectForBot(void* rp) {
+    if (g_removingBot.load()) {
+        return true;
+    }
+    if (!rp) {
+        return false;
+    }
+    const uint64_t uid = *reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(rp) + kOff_RP_UId + 0x10);
+    return (uid & 0xFFFFFFFFFFFF0000ULL) == 0x464F32424F540000ULL;
+}
+
+__declspec(naked) void Hook_ReplPlayer_DisconnectPeer() {
+    __asm {
+        push eax
+        push ecx
+        push edx
+        push eax
+        call ShouldSkipPeerDisconnectForBot
+        test al, al
+        pop edx
+        pop ecx
+        pop eax
+        jnz skip_disconnect
+        jmp dword ptr [g_orig_ReplPlayer_DisconnectPeer]
+    skip_disconnect:
+        ret
+    }
+}
+
 bool RemoveBotPtrInternal(uint8_t* sess, void* rp) {
     if (!sess || !rp) {
         return false;
@@ -1482,7 +1517,9 @@ bool RemoveBotPtrInternal(uint8_t* sess, void* rp) {
     SteamBridge::Instance().SetHostBotCount(botCountNow);
     if (stillInSession) {
         auto delPlayer = reinterpret_cast<fn_Session_DeletePlayerByPtr_t>(kAddr_Session_DeletePlayerByPtr);
+        g_removingBot.store(true);
         delPlayer(sess, rp);
+        g_removingBot.store(false);
         LogInfo("[BOTS] Removed bot rp=%p", rp);
         return true;
     }
@@ -1536,11 +1573,13 @@ void ClearAllBotsInternal(uint8_t* sess) {
     }
     uint8_t* rs = GetReplicatedSession(sess);
     auto delPlayer = reinterpret_cast<fn_Session_DeletePlayerByPtr_t>(kAddr_Session_DeletePlayerByPtr);
+    g_removingBot.store(true);
     for (auto it = toDelete.rbegin(); it != toDelete.rend(); ++it) {
         if (rs && FindPlayerIndex1Based(rs, *it) > 0) {
             delPlayer(sess, *it);
         }
     }
+    g_removingBot.store(false);
     LogInfo("[BOTS] Cleared %u bot(s).", static_cast<unsigned>(toDelete.size()));
 }
 
@@ -2472,8 +2511,10 @@ bool PatchMultiplayerLobby(std::string& src) {
             "\t\tLayout.RowPadding = 1\r\n"
             "\t\tLayout.ReadyCenterY = 5.5\r\n"
             "\t\tLayout.VoiceCenterY = 5.5\r\n"
-            "\t\tLayout.UpgradesTop = 0\r\n"
+            "\t\tLayout.UpgradesTop = 1\r\n"
             "\t\tLayout.ListFont = fontsmall()\r\n"
+            "\t\tLayout.ListFontScale = 0.72\r\n"
+            "\t\tLayout.UpgradesScale = 0.72\r\n"
             "\t\tlocal msgWin = wm.GetWindow(\"msg\")\r\n"
             "\t\tif msgWin then msgWin:SetPosition(320, 330); msgWin:SetSize(640, 22) end\r\n"
             "\telse\r\n"
@@ -2484,7 +2525,43 @@ bool PatchMultiplayerLobby(std::string& src) {
             "\t\tLayout.VoiceCenterY = 9\r\n"
             "\t\tLayout.UpgradesTop = 2\r\n"
             "\t\tLayout.ListFont = fontmedium()\r\n"
+            "\t\tLayout.ListFontScale = 1.0\r\n"
+            "\t\tLayout.UpgradesScale = 1.0\r\n"
             "\tend");
+
+        ok &= ReplaceFirst(
+            src,
+            "local upgradebgsize = wm.GetResourceSize(\"upgrade_backdrop\")\r\n\tlocal upgradefullsize = wm.GetResourceSize(\"upgrade_glow_full\")",
+            "local upgradebgsize = wm.GetResourceSize(\"upgrade_backdrop\")\r\n"
+            "\tlocal upgradefullsize = wm.GetResourceSize(\"upgrade_glow_full\")\r\n"
+            "\tlocal usc = Layout.UpgradesScale or 1.0\r\n"
+            "\tupgradebgsize = { upgradebgsize[1] * usc, upgradebgsize[2] * usc }\r\n"
+            "\tupgradefullsize = { upgradefullsize[1] * usc, upgradefullsize[2] * usc }");
+
+        ok &= ReplaceFirst(
+            src,
+            "Font=Layout.ListFont, Layer=2",
+            "Font=Layout.ListFont, FontScale=Layout.ListFontScale, Layer=2");
+
+        ok &= ReplaceFirst(
+            src,
+            "Font=Layout.ListFont, Align=FONTF_CENTER, Layer=2",
+            "Font=Layout.ListFont, FontScale=Layout.ListFontScale, Align=FONTF_CENTER, Layer=2");
+
+        ok &= ReplaceFirst(
+            src,
+            "Size=wm.GetResourceSize(\"upgrade_glow_full\"), Layer=2",
+            "Size=upgradefullsize, Layer=2");
+
+        ok &= ReplaceFirst(
+            src,
+            "Font=Layout.ListFont, Align=FONTF_CENTER, Layer=2",
+            "Font=Layout.ListFont, FontScale=Layout.ListFontScale, Align=FONTF_CENTER, Layer=2");
+
+        ok &= ReplaceFirst(
+            src,
+            "Font=Layout.RankFont, Align=FONTF_CENTER, Layer=2",
+            "Font=Layout.RankFont, FontScale=Layout.ListFontScale, Align=FONTF_CENTER, Layer=2");
 
         ok &= ReplaceFirst(
             src,
@@ -3328,6 +3405,7 @@ bool InstallBotHooks() {
     ok &= CreateAddrHookOnly("Keyboard::EnqueueKeyEvent", kAddr_Keyboard_EnqueueKeyEvent, &Hook_EnqueueKeyEvent, &g_orig_EnqueueKeyEvent);
     ok &= CreateAddrHookOnly("RemotePlayer::OnPacket", 0x004E2EF0, &Hook_RemotePlayer_OnPacket, &g_orig_RemotePlayer_OnPacket);
     ok &= CreateAddrHookOnly("RemotePlayer::StepResync", 0x004E3100, &Hook_RemotePlayer_StepResync, &g_orig_RemotePlayer_StepResync);
+    ok &= CreateAddrHookOnly("ReplPlayer::DisconnectPeer", kAddr_ReplPlayer_DisconnectPeer, &Hook_ReplPlayer_DisconnectPeer, &g_orig_ReplPlayer_DisconnectPeer);
 
     if (ok) {
         ok &= EnableAddrHook("lua_load", kAddr_lua_load);
@@ -3353,6 +3431,7 @@ bool InstallBotHooks() {
         ok &= EnableAddrHook("Keyboard::EnqueueKeyEvent", kAddr_Keyboard_EnqueueKeyEvent);
         ok &= EnableAddrHook("RemotePlayer::OnPacket", 0x004E2EF0);
         ok &= EnableAddrHook("RemotePlayer::StepResync", 0x004E3100);
+        ok &= EnableAddrHook("ReplPlayer::DisconnectPeer", kAddr_ReplPlayer_DisconnectPeer);
     }
 
     g_botHooksInstalled.store(ok);
