@@ -1126,15 +1126,15 @@ std::string SanitizeAsciiName(const std::string& raw, uint64_t fallbackId) {
     std::string out;
     out.reserve(raw.size());
     for (unsigned char ch : raw) {
-        if (ch >= 0x20 && ch <= 0x7E) {
+        if (ch >= 0x20 && ch != '#' && ch != '\r' && ch != '\n') {
             out.push_back(static_cast<char>(ch));
         }
     }
     if (out.empty()) {
         out = "Player_" + std::to_string(fallbackId % 10000);
     }
-    if (out.size() > 28) {
-        out.resize(28);
+    if (out.size() > 40) {
+        out.resize(40);
     }
     return out;
 }

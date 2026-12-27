@@ -1782,9 +1782,10 @@ std::string HostKickOrBanAtSlot(int idx1, bool doBan) {
     }
 
     // Compute 1-based human ordinal among non-bot players (host = 1, first remote human = 2, ...)
-    int humanOrd = 1;
+    // rs[0] is host (idx1 = 1); target is rs[idx1 - 1], so count remote humans strictly before idx1 - 1.
+    int humanOrd = 2;
     int total = GetSessionPlayersCount(rs);
-    for (int i = 1; i < idx1 && i < total; ++i) {
+    for (int i = 1; i < idx1 - 1 && i < total; ++i) {
         void* p = GetSessionPlayerAt(rs, i);
         bool pIsBot = false;
         {
@@ -1795,7 +1796,6 @@ std::string HostKickOrBanAtSlot(int idx1, bool doBan) {
             ++humanOrd;
         }
     }
-    ++humanOrd; // 1-based slot (2 = first remote human)
 
     std::string targetName;
     uint64_t targetSid = 0;
@@ -1804,18 +1804,16 @@ std::string HostKickOrBanAtSlot(int idx1, bool doBan) {
         ? SteamBridge::Instance().BanPeerByNameOrSlot(query, &targetName, &targetSid)
         : SteamBridge::Instance().KickPeerByNameOrSlot(query, &targetName, &targetSid);
 
-    auto delPlayer = reinterpret_cast<fn_Session_DeletePlayerByPtr_t>(kAddr_Session_DeletePlayerByPtr);
-    g_removingBot.store(true);
-    delPlayer(sess, rp);
-    g_removingBot.store(false);
-
+    // Do NOT call Session::DeletePlayerByPtr directly on remote human players:
+    // erasing a client's own ReplicatedPlayer while still connected triggers R6025 purecall on the client.
+    // Closing their P2P connection in SteamBridge disconnects them cleanly on both host and client.
     if (netOk) {
         if (doBan) {
             return "[FO2MP] Banned " + targetName + " (" + std::to_string(targetSid) + ")";
         }
         return "[FO2MP] Kicked " + targetName;
     }
-    return doBan ? "[FO2MP] Player removed (SteamID not found for ban)." : "[FO2MP] Player kicked.";
+    return doBan ? "[FO2MP] Could not find player SteamID to ban." : "[FO2MP] Could not find player to kick.";
 }
 
 int __cdecl Lua_FO2MP_HostKickPlayer(lua_State* L) {
