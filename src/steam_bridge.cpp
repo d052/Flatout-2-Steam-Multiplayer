@@ -63,6 +63,7 @@ struct VirtualPeer {
     bool remoteClosedLogged = false;
     int pingMs = -1;
     float quality = -1.0f;
+    std::string inGameName;
     std::deque<OutgoingPacket> pendingOutgoing;
     // Traffic diagnostics (reset every stats window)
     uint32_t statTxPkts = 0;
@@ -962,6 +963,24 @@ void PatchPlayerNamePingLocked(std::vector<uint8_t>& pkt, uint16_t destPortHost,
             continue;
         }
 
+        // Capture remote player's in-game profile name (UTF-16LE -> UTF-8) for /kick & /ban by in-game nick
+        {
+            const int wlen = static_cast<int>((nulOff - nameOff) / 2);
+            if (wlen > 0 && wlen <= 32) {
+                std::wstring wn(static_cast<size_t>(wlen), L'\0');
+                for (int wi = 0; wi < wlen; ++wi) {
+                    const size_t o = nameOff + static_cast<size_t>(wi) * 2;
+                    wn[static_cast<size_t>(wi)] = static_cast<wchar_t>(pkt[o] | (pkt[o + 1] << 8));
+                }
+                int u8len = WideCharToMultiByte(CP_UTF8, 0, wn.c_str(), wlen, nullptr, 0, nullptr, nullptr);
+                if (u8len > 0) {
+                    std::string u8(static_cast<size_t>(u8len), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, wn.c_str(), wlen, &u8[0], u8len, nullptr, nullptr);
+                    peer.inGameName = u8;
+                }
+            }
+        }
+
         // Find enclosing 0x23 <u16 len23> record so all container lengths stay consistent
         size_t pos23 = SIZE_MAX;
         uint16_t len23 = 0;
@@ -1234,7 +1253,28 @@ bool FindModerationPeerLocked(const std::string& rawQuery, uint64_t* outSteamId,
     }
 
     // Build candidate list from current lobby members (excluding self)
-    std::vector<std::pair<uint64_t, std::string>> candidates;
+    struct ModCandidate {
+        uint64_t steamId = 0;
+        std::string displayName;
+        std::string steamName;
+        std::string inGameName;
+    };
+    auto makeCand = [&](uint64_t sid) -> ModCandidate {
+        ModCandidate c{};
+        c.steamId = sid;
+        if (g_state.friendsIf) {
+            const char* p = g_state.friendsIf->GetFriendPersonaName(CSteamID(sid));
+            if (p && p[0]) c.steamName = SanitizeAsciiName(p, sid);
+        }
+        if (auto pit = g_state.steamToPeerIdx.find(sid); pit != g_state.steamToPeerIdx.end() && pit->second < g_state.peers.size()) {
+            const std::string& ign = g_state.peers[pit->second].inGameName;
+            if (!ign.empty()) c.inGameName = SanitizeAsciiName(ign, sid);
+        }
+        c.displayName = !c.inGameName.empty() ? c.inGameName : (!c.steamName.empty() ? c.steamName : ("Player_" + std::to_string(sid % 10000)));
+        return c;
+    };
+
+    std::vector<ModCandidate> candidates;
     if (g_state.mmIf && g_state.currentLobbyId != 0) {
         CSteamID lobby(g_state.currentLobbyId);
         int n = g_state.mmIf->GetNumLobbyMembers(lobby);
@@ -1242,12 +1282,7 @@ bool FindModerationPeerLocked(const std::string& rawQuery, uint64_t* outSteamId,
             CSteamID mId = g_state.mmIf->GetLobbyMemberByIndex(lobby, i);
             uint64_t sid = mId.ConvertToUint64();
             if (sid == 0 || sid == g_state.mySteamId) continue;
-            std::string nm;
-            if (g_state.friendsIf) {
-                const char* p = g_state.friendsIf->GetFriendPersonaName(mId);
-                if (p && p[0]) nm = p;
-            }
-            candidates.emplace_back(sid, SanitizeAsciiName(nm, sid));
+            candidates.push_back(makeCand(sid));
         }
     }
     // Also include connected peers in case lobby membership lags
@@ -1255,43 +1290,40 @@ bool FindModerationPeerLocked(const std::string& rawQuery, uint64_t* outSteamId,
         if (peer.steamId == 0 || peer.steamId == g_state.mySteamId || !peer.connConnected) continue;
         bool exists = false;
         for (const auto& c : candidates) {
-            if (c.first == peer.steamId) { exists = true; break; }
+            if (c.steamId == peer.steamId) { exists = true; break; }
         }
         if (!exists) {
-            std::string nm;
-            if (g_state.friendsIf) {
-                const char* p = g_state.friendsIf->GetFriendPersonaName(CSteamID(peer.steamId));
-                if (p && p[0]) nm = p;
-            }
-            candidates.emplace_back(peer.steamId, SanitizeAsciiName(nm, peer.steamId));
+            candidates.push_back(makeCand(peer.steamId));
         }
     }
 
     // 1. Exact SteamID64 match
     if (allDigits && qNum > 1000000ULL) {
         for (const auto& c : candidates) {
-            if (c.first == qNum) {
-                if (outSteamId) *outSteamId = c.first;
-                if (outName) *outName = c.second;
+            if (c.steamId == qNum) {
+                if (outSteamId) *outSteamId = c.steamId;
+                if (outName) *outName = c.displayName;
                 return true;
             }
         }
     }
 
-    // 2. Exact name match (case-insensitive)
+    // 2. Exact name match (in-game profile name OR Steam name, case-insensitive)
     for (const auto& c : candidates) {
-        if (ToLowerStr(c.second) == qLow) {
-            if (outSteamId) *outSteamId = c.first;
-            if (outName) *outName = c.second;
+        if ((!c.inGameName.empty() && ToLowerStr(c.inGameName) == qLow) ||
+            (!c.steamName.empty() && ToLowerStr(c.steamName) == qLow)) {
+            if (outSteamId) *outSteamId = c.steamId;
+            if (outName) *outName = c.displayName;
             return true;
         }
     }
 
-    // 3. Substring name match (case-insensitive)
+    // 3. Substring name match (in-game profile name OR Steam name, case-insensitive)
     for (const auto& c : candidates) {
-        if (ToLowerStr(c.second).find(qLow) != std::string::npos) {
-            if (outSteamId) *outSteamId = c.first;
-            if (outName) *outName = c.second;
+        if ((!c.inGameName.empty() && ToLowerStr(c.inGameName).find(qLow) != std::string::npos) ||
+            (!c.steamName.empty() && ToLowerStr(c.steamName).find(qLow) != std::string::npos)) {
+            if (outSteamId) *outSteamId = c.steamId;
+            if (outName) *outName = c.displayName;
             return true;
         }
     }
@@ -1299,8 +1331,8 @@ bool FindModerationPeerLocked(const std::string& rawQuery, uint64_t* outSteamId,
     // 4. 1-based remote human index fallback (e.g. "2" = first remote player after host)
     if (allDigits && qNum >= 2 && (qNum - 2) < candidates.size()) {
         const auto& c = candidates[static_cast<size_t>(qNum - 2)];
-        if (outSteamId) *outSteamId = c.first;
-        if (outName) *outName = c.second;
+        if (outSteamId) *outSteamId = c.steamId;
+        if (outName) *outName = c.displayName;
         return true;
     }
 
