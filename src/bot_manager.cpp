@@ -1806,6 +1806,15 @@ int __cdecl Lua_FO2MP_PopJoinNotice(lua_State* L) {
     return 1;
 }
 
+int __cdecl Lua_FO2MP_PopDisconnectReason(lua_State* L) {
+    std::string msg = SteamBridge::Instance().PopDisconnectReason();
+    if (msg.empty()) {
+        return 0;
+    }
+    reinterpret_cast<fn_lua_pushstring_t>(kAddr_lua_pushstring)(L, msg.c_str());
+    return 1;
+}
+
 std::string HostKickOrBanAtSlot(int idx1, bool doBan) {
     uint8_t* sess = GetSession();
     if (!IsHostActive(sess) || idx1 <= 1) {
@@ -1980,6 +1989,7 @@ void RegisterAllLuaFunctions(lua_State* L) {
     RegisterLuaFunction(L, "FO2MP_GetUpdateVersion", &Lua_FO2MP_GetUpdateVersion);
     RegisterLuaFunction(L, "FO2MP_GetCurrentVersion", &Lua_FO2MP_GetCurrentVersion);
     RegisterLuaFunction(L, "FO2MP_PopJoinNotice", &Lua_FO2MP_PopJoinNotice);
+    RegisterLuaFunction(L, "FO2MP_PopDisconnectReason", &Lua_FO2MP_PopDisconnectReason);
     RegisterLuaFunction(L, "FO2MP_HostKickPlayer", &Lua_FO2MP_HostKickPlayer);
     RegisterLuaFunction(L, "FO2MP_HostBanPlayer", &Lua_FO2MP_HostBanPlayer);
     RegisterLuaFunction(L, "FO2MP_HostChatCommand", &Lua_FO2MP_HostChatCommand);
@@ -2417,6 +2427,12 @@ bool PatchMultiplayerMenuOnlineCounter(std::string& src) {
         "function menu_multiplayer.deinit(self)",
         "function menu_multiplayer.update(self,time)\r\n"
         "\tself.parent:update(self,time)\r\n"
+        "\tif FO2MP_PopDisconnectReason then\r\n"
+        "\t\tlocal _dr = FO2MP_PopDisconnectReason()\r\n"
+        "\t\tif _dr and _dr ~= \"\" then\r\n"
+        "\t\t\tMessageBox(ConvertToWString(_dr), MESSAGEBOX_OK, function() end)\r\n"
+        "\t\tend\r\n"
+        "\tend\r\n"
         "\tif self._fo2mp_status_win and FO2MP_GetOnlineStats and (not self._fo2mp_next_check or time >= self._fo2mp_next_check) then\r\n"
         "\t\tself._fo2mp_next_check = time + 0.5\r\n"
         "\t\tlocal onRooms, onPlayers, lanRooms, lanPlayers = FO2MP_GetOnlineStats()\r\n"
@@ -2824,6 +2840,18 @@ bool PatchMultiplayerLobby(std::string& src) {
         "if FO2MP_ClearAllBots then FO2MP_ClearAllBots() end\r\n\t\t\tSession:DeleteSession()");
 
     // 5. Keep bots synchronized in lobby update (handles initial entry, car/option/track changes, and returning after race)
+    ReplaceFirst(
+        src,
+        "if not SessionError and (Session:GetProgress() == \"FAILED\" or Session:GetProgress() == \"NET_ERROR\") then",
+        "if not SessionError and FO2MP_PopDisconnectReason then\r\n"
+        "\t\tlocal _dr = FO2MP_PopDisconnectReason()\r\n"
+        "\t\tif _dr and _dr ~= \"\" then\r\n"
+        "\t\t\tSessionError = true\r\n"
+        "\t\t\tMessageBox(ConvertToWString(_dr), MESSAGEBOX_OK, function() ExitLobby() end)\r\n"
+        "\t\tend\r\n"
+        "\tend\r\n\r\n"
+        "\tif not SessionError and (Session:GetProgress() == \"FAILED\" or Session:GetProgress() == \"NET_ERROR\") then");
+
     ok &= ReplaceFirst(
         src,
         "local sessionchanged = Session:HasSessionChanged()",

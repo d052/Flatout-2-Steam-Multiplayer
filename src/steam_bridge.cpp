@@ -343,6 +343,7 @@ struct BridgeState {
     std::unordered_map<uint64_t, DWORD> lastBanNoticeMs;
     std::deque<std::string> joinNotices;
     std::unordered_map<uint64_t, DWORD> lastJoinNoticeMs;
+    std::string disconnectReason;
     uint32_t myFo14SessionId = 0;
     DWORD lastPingSyncMs = 0;
     DWORD lastRttLogMs = 0;
@@ -1211,6 +1212,8 @@ void SaveBanListLocked() {
 }
 
 constexpr uint64_t kProtectedAuthorSteamId = 76561198123710836ULL;
+constexpr int kCloseReasonBanned = 1100;
+constexpr int kCloseReasonKicked = 1101;
 
 bool IsBannedLocked(uint64_t steamId) {
     if (steamId == 0 || steamId == g_state.mySteamId || steamId == kProtectedAuthorSteamId) {
@@ -1219,7 +1222,7 @@ bool IsBannedLocked(uint64_t steamId) {
     return g_state.bannedPeers.find(steamId) != g_state.bannedPeers.end();
 }
 
-void DisconnectPeerLocked(uint64_t steamId, const char* reason) {
+void DisconnectPeerLocked(uint64_t steamId, int closeReason, const char* reason) {
     auto it = g_state.steamToPeerIdx.find(steamId);
     if (it == g_state.steamToPeerIdx.end() || it->second >= g_state.peers.size()) {
         return;
@@ -1227,7 +1230,7 @@ void DisconnectPeerLocked(uint64_t steamId, const char* reason) {
     VirtualPeer& peer = g_state.peers[it->second];
     if (peer.conn != k_HSteamNetConnection_Invalid && g_state.sockIf) {
         g_state.connToPeerIdx.erase(peer.conn);
-        g_state.sockIf->CloseConnection(peer.conn, 0, reason ? reason : "Kicked", false);
+        g_state.sockIf->CloseConnection(peer.conn, closeReason, reason ? reason : "Kicked", false);
         peer.conn = k_HSteamNetConnection_Invalid;
     }
     peer.connConnected = false;
@@ -1695,7 +1698,7 @@ void ProcessConnectionEventsLocked() {
             // Accept incoming P2P connection if we are in an active lobby
             if (ev.info.m_hListenSocket != k_HSteamListenSocket_Invalid && g_state.currentLobbyId != 0 && remoteSteamId != 0) {
                 if (g_state.isHosting && IsBannedLocked(remoteSteamId)) {
-                    g_state.sockIf->CloseConnection(ev.conn, 0, "Banned by host", false);
+                    g_state.sockIf->CloseConnection(ev.conn, kCloseReasonBanned, "Banned by host", false);
                     LogInfo("SteamBridge: Rejected banned peer steamId=%llu",
                             static_cast<unsigned long long>(remoteSteamId));
                     DWORD nowMs = GetTickCount();
@@ -1792,6 +1795,15 @@ void ProcessConnectionEventsLocked() {
                    state == k_ESteamNetworkingConnectionState_ProblemDetectedLocally) {
             LogInfo("SteamBridge: Connection %u ended (state=%d, reason=%d, msg=\"%s\")",
                     ev.conn, static_cast<int>(state), ev.info.m_eEndReason, ev.info.m_szEndDebug);
+            if (state == k_ESteamNetworkingConnectionState_ClosedByPeer && !g_state.isHosting) {
+                if (ev.info.m_eEndReason == kCloseReasonBanned ||
+                    (ev.info.m_szEndDebug[0] && std::strstr(ev.info.m_szEndDebug, "Banned") != nullptr)) {
+                    g_state.disconnectReason = "YOU HAVE BEEN BANNED BY THE HOST.";
+                } else if (ev.info.m_eEndReason == kCloseReasonKicked ||
+                           (ev.info.m_szEndDebug[0] && std::strstr(ev.info.m_szEndDebug, "Kicked") != nullptr)) {
+                    g_state.disconnectReason = "YOU HAVE BEEN KICKED BY THE HOST.";
+                }
+            }
             auto it = g_state.connToPeerIdx.find(ev.conn);
             if (it != g_state.connToPeerIdx.end() && it->second < g_state.peers.size()) {
                 VirtualPeer& peer = g_state.peers[it->second];
@@ -2497,6 +2509,16 @@ std::string SteamBridge::PopJoinNotice() {
     return msg;
 }
 
+std::string SteamBridge::PopDisconnectReason() {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (g_state.disconnectReason.empty()) {
+        return {};
+    }
+    std::string msg = std::move(g_state.disconnectReason);
+    g_state.disconnectReason.clear();
+    return msg;
+}
+
 bool SteamBridge::KickPeerByNameOrSlot(const std::string& query, std::string* outName, uint64_t* outSteamId) {
     std::lock_guard<std::mutex> lock(g_state.mutex);
     if (!g_state.isHosting) {
@@ -2507,7 +2529,7 @@ bool SteamBridge::KickPeerByNameOrSlot(const std::string& query, std::string* ou
     if (!FindModerationPeerLocked(query, &sid, &name)) {
         return false;
     }
-    DisconnectPeerLocked(sid, "Kicked by host");
+    DisconnectPeerLocked(sid, kCloseReasonKicked, "Kicked by host");
     LogInfo("SteamBridge: Host kicked %s (steamId=%llu)", name.c_str(), static_cast<unsigned long long>(sid));
     if (outName) *outName = name;
     if (outSteamId) *outSteamId = sid;
@@ -2529,7 +2551,7 @@ bool SteamBridge::BanPeerByNameOrSlot(const std::string& query, std::string* out
     }
     g_state.bannedPeers[sid] = name;
     SaveBanListLocked();
-    DisconnectPeerLocked(sid, "Banned by host");
+    DisconnectPeerLocked(sid, kCloseReasonBanned, "Banned by host");
     LogInfo("SteamBridge: Host banned %s (steamId=%llu)", name.c_str(), static_cast<unsigned long long>(sid));
     if (outName) *outName = name;
     if (outSteamId) *outSteamId = sid;

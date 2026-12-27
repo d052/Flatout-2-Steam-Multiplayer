@@ -83,6 +83,7 @@ public:
     std::string GetCurrentRoomName() const;
     int GetCurrentLobbyPingMs() const;
     std::string PopJoinNotice();
+    std::string PopDisconnectReason();
 
     // Host kick/ban moderation (persisted in fo2mp_bans.txt by SteamID64)
     bool KickPeerByNameOrSlot(const std::string& query, std::string* outName, uint64_t* outSteamId);
