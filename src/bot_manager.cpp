@@ -1856,25 +1856,25 @@ int __cdecl Lua_FO2MP_HostChatCommand(lua_State* L) {
 
     std::string reply;
     if (cmd == "/help") {
-        reply = "[FO2MP] /kick <name|#>, /ban <name|#>, /bans, /unban <name|id>";
+        reply = "[FO2MP] /kick <name|#>, /ban <name|#>, /bans, /unban <# | name | all>";
     } else if (cmd == "/bans") {
         auto bans = SteamBridge::Instance().GetBanListSnapshot();
         if (bans.empty()) {
             reply = "[FO2MP] Ban list is empty.";
         } else {
             reply = "[FO2MP] Banned (" + std::to_string(bans.size()) + "): ";
-            for (size_t i = 0; i < bans.size() && i < 4; ++i) {
+            for (size_t i = 0; i < bans.size() && i < 6; ++i) {
                 if (i > 0) reply += ", ";
-                reply += bans[i].second + " (" + std::to_string(bans[i].first) + ")";
+                reply += "#" + std::to_string(i + 1) + " " + bans[i].second;
             }
-            if (bans.size() > 4) {
+            if (bans.size() > 6) {
                 reply += " ...";
             }
         }
     } else if (cmd == "/unban") {
         std::string removed;
         if (arg.empty()) {
-            reply = "[FO2MP] Usage: /unban <name or SteamID>";
+            reply = "[FO2MP] Usage: /unban <# | name | all>";
         } else if (SteamBridge::Instance().UnbanByQuery(arg, &removed)) {
             reply = "[FO2MP] Unbanned " + removed;
         } else {

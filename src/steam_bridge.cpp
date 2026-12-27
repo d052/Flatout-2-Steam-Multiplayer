@@ -2513,14 +2513,52 @@ bool SteamBridge::UnbanByQuery(const std::string& query, std::string* outRemoved
     q = q.substr(qs, qe - qs + 1);
     if (q.empty()) return false;
 
-    uint64_t qNum = _strtoui64(q.c_str(), nullptr, 10);
     std::string qLow = ToLowerStr(q);
+    if (qLow == "all") {
+        if (g_state.bannedPeers.empty()) return false;
+        size_t cnt = g_state.bannedPeers.size();
+        g_state.bannedPeers.clear();
+        SaveBanListLocked();
+        LogInfo("SteamBridge: Host cleared all %u ban(s).", static_cast<unsigned>(cnt));
+        if (outRemoved) *outRemoved = "all (" + std::to_string(cnt) + ")";
+        return true;
+    }
 
-    for (auto it = g_state.bannedPeers.begin(); it != g_state.bannedPeers.end(); ++it) {
-        if ((qNum > 1000000ULL && it->first == qNum) || ToLowerStr(it->second).find(qLow) != std::string::npos) {
-            std::string removed = it->second + " (" + std::to_string(it->first) + ")";
-            LogInfo("SteamBridge: Host unbanned %s", removed.c_str());
-            g_state.bannedPeers.erase(it);
+    // Build stable sorted list matching GetBanListSnapshot() so #1, #2, ... match /bans
+    std::vector<std::pair<uint64_t, std::string>> sorted(g_state.bannedPeers.begin(), g_state.bannedPeers.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    // Strip optional leading '#' for index lookup (e.g. "/unban #1" or "/unban 1")
+    std::string numPart = (!q.empty() && q[0] == '#') ? q.substr(1) : q;
+    bool allDigits = !numPart.empty();
+    for (char c : numPart) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) {
+            allDigits = false;
+            break;
+        }
+    }
+    uint64_t qNum = allDigits ? _strtoui64(numPart.c_str(), nullptr, 10) : 0;
+
+    // 1. Short list index (#1..#N from /bans)
+    if (allDigits && qNum >= 1 && qNum <= sorted.size()) {
+        uint64_t sid = sorted[static_cast<size_t>(qNum - 1)].first;
+        std::string nm = sorted[static_cast<size_t>(qNum - 1)].second;
+        g_state.bannedPeers.erase(sid);
+        SaveBanListLocked();
+        std::string removed = "#" + std::to_string(qNum) + " " + nm;
+        LogInfo("SteamBridge: Host unbanned %s (%llu)", nm.c_str(), static_cast<unsigned long long>(sid));
+        if (outRemoved) *outRemoved = removed;
+        return true;
+    }
+
+    // 2. Exact SteamID64 or name substring match
+    for (const auto& entry : sorted) {
+        if ((allDigits && qNum > 1000000ULL && entry.first == qNum) ||
+            ToLowerStr(entry.second).find(qLow) != std::string::npos) {
+            std::string removed = entry.second;
+            LogInfo("SteamBridge: Host unbanned %s (%llu)", entry.second.c_str(),
+                    static_cast<unsigned long long>(entry.first));
+            g_state.bannedPeers.erase(entry.first);
             SaveBanListLocked();
             if (outRemoved) *outRemoved = removed;
             return true;
@@ -2531,11 +2569,8 @@ bool SteamBridge::UnbanByQuery(const std::string& query, std::string* outRemoved
 
 std::vector<std::pair<uint64_t, std::string>> SteamBridge::GetBanListSnapshot() const {
     std::lock_guard<std::mutex> lock(g_state.mutex);
-    std::vector<std::pair<uint64_t, std::string>> out;
-    out.reserve(g_state.bannedPeers.size());
-    for (const auto& kv : g_state.bannedPeers) {
-        out.emplace_back(kv.first, kv.second);
-    }
+    std::vector<std::pair<uint64_t, std::string>> out(g_state.bannedPeers.begin(), g_state.bannedPeers.end());
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     return out;
 }
 
