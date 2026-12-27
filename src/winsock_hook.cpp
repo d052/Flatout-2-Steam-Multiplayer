@@ -232,6 +232,24 @@ const char* MapQr2KeyId(uint8_t id) {
     }
 }
 
+std::string TruncateUtf8Chars(const std::string& s, size_t maxChars) {
+    size_t i = 0;
+    size_t chars = 0;
+    while (i < s.size() && chars < maxChars) {
+        const uint8_t c = static_cast<uint8_t>(s[i]);
+        size_t step = 1;
+        if ((c & 0xE0) == 0xC0) step = 2;
+        else if ((c & 0xF0) == 0xE0) step = 3;
+        else if ((c & 0xF8) == 0xF0) step = 4;
+        if (i + step > s.size()) {
+            break;
+        }
+        i += step;
+        ++chars;
+    }
+    return s.substr(0, i);
+}
+
 std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* key) {
     if (!key || !key[0]) {
         return {};
@@ -239,7 +257,9 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
     std::string k(key);
     std::string val = FindQr2Field(lobby, key);
     if (k == "hostname") {
-        std::string baseName = !val.empty() ? val : (!lobby.roomName.empty() ? lobby.roomName : "FO2 Room");
+        // Prefer UTF-8 roomName from fo2_adv/fo2_name over QR2 hostname,
+        // because FlatOut 2's QR2 sender truncates UTF-16 Cyrillic chars to low bytes.
+        std::string baseName = !lobby.roomName.empty() ? lobby.roomName : (!val.empty() ? val : "FO2 Room");
         std::string prefix;
         if (lobby.pingMs >= 0) {
             char pbuf[24] = {};
@@ -263,11 +283,7 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
             _snprintf_s(bbuf, sizeof(bbuf), _TRUNCATE, "[%d BOT] ", lobby.botCount);
             prefix += bbuf;
         }
-        val = prefix + baseName;
-        if (val.size() > 48) {
-            val.resize(48);
-        }
-        return val;
+        return TruncateUtf8Chars(prefix + baseName, 48);
     }
     if (k == "numplayers") {
         int qrNum = !val.empty() ? std::atoi(val.c_str()) : 0;
@@ -493,7 +509,7 @@ std::vector<uint8_t> BuildSb2ResponsePacket(const uint8_t* req, int reqLen) {
         for (const auto& f : fields) {
             std::string val = FindQr2Field(lobby, f.c_str());
             if (f == "hostname") {
-                std::string baseName = !val.empty() ? val : (!lobby.roomName.empty() ? lobby.roomName : "FO2 Room");
+                std::string baseName = !lobby.roomName.empty() ? lobby.roomName : (!val.empty() ? val : "FO2 Room");
                 std::string prefix;
                 if (lobby.pingMs >= 0) {
                     char pbuf[24] = {};
@@ -503,8 +519,7 @@ std::vector<uint8_t> BuildSb2ResponsePacket(const uint8_t* req, int reqLen) {
                 if (isModded) {
                     prefix += "[mode] ";
                 }
-                val = prefix + baseName;
-                if (val.size() > 48) val.resize(48);
+                val = TruncateUtf8Chars(prefix + baseName, 48);
             } else if (f == "numplayers") {
                 val = std::to_string(curPlayers);
             } else if (f == "maxplayers") {

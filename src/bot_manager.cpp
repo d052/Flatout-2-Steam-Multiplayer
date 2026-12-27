@@ -419,6 +419,54 @@ __declspec(naked) void Stub_PeerConn_InitStreams32() {
     }
 }
 
+// GameSpy SB2 browser (0x0051AEA3..0x0051AED5) widens 8-bit hostname bytes into std::wstring
+// using naive Latin-1 zero-extension (wstr[i] = (uint8_t)str[i]), corrupting UTF-8 Cyrillic/Unicode.
+// Decode UTF-8 -> UTF-16 into the already-allocated std::wstring buffer at [sp+0x24] (len <= srcLen).
+void __stdcall ConvertSb2HostnameUtf8(uint8_t* sp) {
+    const uint32_t srcLen = *reinterpret_cast<const uint32_t*>(sp + 0x54);
+    const uint32_t srcRes = *reinterpret_cast<const uint32_t*>(sp + 0x58);
+    const char* src = (srcRes >= 0x10)
+        ? *reinterpret_cast<const char* const*>(sp + 0x44)
+        : reinterpret_cast<const char*>(sp + 0x44);
+
+    const uint32_t dstRes = *reinterpret_cast<const uint32_t*>(sp + 0x3C);
+    wchar_t* dst = (dstRes >= 8)
+        ? *reinterpret_cast<wchar_t* const*>(sp + 0x28)
+        : reinterpret_cast<wchar_t*>(sp + 0x28);
+
+    if (!src || !dst || srcLen == 0) {
+        return;
+    }
+
+    const int wlen = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS,
+        src, static_cast<int>(srcLen),
+        dst, static_cast<int>(srcLen));
+    if (wlen > 0 && static_cast<uint32_t>(wlen) <= srcLen) {
+        dst[wlen] = L'\0';
+        *reinterpret_cast<uint32_t*>(sp + 0x38) = static_cast<uint32_t>(wlen);
+        return;
+    }
+
+    for (uint32_t i = 0; i < srcLen; ++i) {
+        dst[i] = static_cast<wchar_t>(static_cast<uint8_t>(src[i]));
+    }
+    dst[srcLen] = L'\0';
+    *reinterpret_cast<uint32_t*>(sp + 0x38) = srcLen;
+}
+
+__declspec(naked) void Stub_Sb2Hostname_Utf8ToWide() {
+    __asm {
+        pushad
+        lea eax, [esp + 32]
+        push eax
+        call ConvertSb2HostnameUtf8
+        popad
+        push 0x0051AED5
+        ret
+    }
+}
+
 using FnHudRenderPositionsList = void(__stdcall*)(void* hud, void* player, float x, float y);
 FnHudRenderPositionsList g_orig_HudRenderPositionsList = nullptr;
 
@@ -3672,6 +3720,15 @@ bool InstallEarlySlotPatches() {
         ok &= patchJumpStub(0x0046E47A, 7, reinterpret_cast<const void*>(&Stub_Player_CollisionCredit_Clamp8));
         ok &= patchJumpStub(0x0047B37E, 8, reinterpret_cast<const void*>(&Stub_DerbyScore_SortBuf32));
         ok &= patchJumpStub(0x00508E85, 15, reinterpret_cast<const void*>(&Stub_PeerConn_InitStreams32));
+
+        // Optional UTF-8 decoder for SB2 online browser hostname (fixes Cyrillic room names)
+        static constexpr uint8_t kSb2HostWidenOrig[16] = {
+            0x83, 0x7C, 0x24, 0x58, 0x10, 0x8B, 0x4C, 0x24,
+            0x44, 0x73, 0x04, 0x8D, 0x4C, 0x24, 0x44, 0x8B
+        };
+        if (std::memcmp(reinterpret_cast<const void*>(0x0051AEA3), kSb2HostWidenOrig, 16) == 0) {
+            patchJumpStub(0x0051AEA3, 50, reinterpret_cast<const void*>(&Stub_Sb2Hostname_Utf8ToWide));
+        }
     }
 
     g_slotExpansionActive.store(ok);
