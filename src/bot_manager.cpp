@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -1689,6 +1690,15 @@ int __cdecl Lua_FO2MP_Log(lua_State* L) {
     return 0;
 }
 
+int __cdecl Lua_FO2MP_Random(lua_State* L) {
+    int maxVal = (LuaGetTop(L) >= 1) ? LuaToInteger(L, 1) : 1;
+    if (maxVal < 1) maxVal = 1;
+    static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64() ^ GetCurrentProcessId()));
+    std::uniform_int_distribution<int> dist(1, maxVal);
+    LuaPushNumber(L, static_cast<float>(dist(rng)));
+    return 1;
+}
+
 int __cdecl Lua_FO2MP_GetBotSkill(lua_State* L) {
     LuaPushNumber(L, static_cast<float>(g_desiredBotSkill));
     return 1;
@@ -1748,6 +1758,166 @@ int __cdecl Lua_FO2MP_PopJoinNotice(lua_State* L) {
     return 1;
 }
 
+std::string HostKickOrBanAtSlot(int idx1, bool doBan) {
+    uint8_t* sess = GetSession();
+    if (!IsHostActive(sess) || idx1 <= 1) {
+        return {};
+    }
+    uint8_t* rs = GetReplicatedSession(sess);
+    void* rp = GetSessionPlayerAt(rs, idx1 - 1);
+    if (!rp) {
+        return {};
+    }
+    bool isBot = false;
+    {
+        std::lock_guard<std::mutex> lock(g_botMutex);
+        isBot = std::find(g_bots.begin(), g_bots.end(), rp) != g_bots.end();
+    }
+    if (isBot) {
+        if (!doBan && RemoveBotPtrInternal(sess, rp)) {
+            if (g_desiredBots > 0) --g_desiredBots;
+            return "[FO2MP] Bot removed.";
+        }
+        return "[FO2MP] Cannot ban an AI bot.";
+    }
+
+    // Compute 1-based human ordinal among non-bot players (host = 1, first remote human = 2, ...)
+    int humanOrd = 1;
+    int total = GetSessionPlayersCount(rs);
+    for (int i = 1; i < idx1 && i < total; ++i) {
+        void* p = GetSessionPlayerAt(rs, i);
+        bool pIsBot = false;
+        {
+            std::lock_guard<std::mutex> lock(g_botMutex);
+            pIsBot = std::find(g_bots.begin(), g_bots.end(), p) != g_bots.end();
+        }
+        if (!pIsBot) {
+            ++humanOrd;
+        }
+    }
+    ++humanOrd; // 1-based slot (2 = first remote human)
+
+    std::string targetName;
+    uint64_t targetSid = 0;
+    const std::string query = std::to_string(humanOrd);
+    const bool netOk = doBan
+        ? SteamBridge::Instance().BanPeerByNameOrSlot(query, &targetName, &targetSid)
+        : SteamBridge::Instance().KickPeerByNameOrSlot(query, &targetName, &targetSid);
+
+    auto delPlayer = reinterpret_cast<fn_Session_DeletePlayerByPtr_t>(kAddr_Session_DeletePlayerByPtr);
+    g_removingBot.store(true);
+    delPlayer(sess, rp);
+    g_removingBot.store(false);
+
+    if (netOk) {
+        if (doBan) {
+            return "[FO2MP] Banned " + targetName + " (" + std::to_string(targetSid) + ")";
+        }
+        return "[FO2MP] Kicked " + targetName;
+    }
+    return doBan ? "[FO2MP] Player removed (SteamID not found for ban)." : "[FO2MP] Player kicked.";
+}
+
+int __cdecl Lua_FO2MP_HostKickPlayer(lua_State* L) {
+    const int idx1 = (LuaGetTop(L) >= 1) ? LuaToInteger(L, 1) : 0;
+    std::string msg = HostKickOrBanAtSlot(idx1, false);
+    reinterpret_cast<fn_lua_pushstring_t>(kAddr_lua_pushstring)(L, msg.c_str());
+    return 1;
+}
+
+int __cdecl Lua_FO2MP_HostBanPlayer(lua_State* L) {
+    const int idx1 = (LuaGetTop(L) >= 1) ? LuaToInteger(L, 1) : 0;
+    std::string msg = HostKickOrBanAtSlot(idx1, true);
+    reinterpret_cast<fn_lua_pushstring_t>(kAddr_lua_pushstring)(L, msg.c_str());
+    return 1;
+}
+
+int __cdecl Lua_FO2MP_HostChatCommand(lua_State* L) {
+    const char* raw = (LuaGetTop(L) >= 1) ? LuaToString(L, 1) : nullptr;
+    if (!raw || raw[0] != '/') {
+        reinterpret_cast<fn_lua_pushstring_t>(kAddr_lua_pushstring)(L, "");
+        return 1;
+    }
+    uint8_t* sess = GetSession();
+    if (!IsHostActive(sess)) {
+        reinterpret_cast<fn_lua_pushstring_t>(kAddr_lua_pushstring)(L, "[FO2MP] Only the host can use commands.");
+        return 1;
+    }
+
+    std::string line(raw);
+    size_t sp = line.find(' ');
+    std::string cmd = (sp == std::string::npos) ? line : line.substr(0, sp);
+    for (char& ch : cmd) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    std::string arg = (sp == std::string::npos) ? std::string() : line.substr(sp + 1);
+    size_t as = arg.find_first_not_of(" \t");
+    arg = (as == std::string::npos) ? std::string() : arg.substr(as);
+
+    std::string reply;
+    if (cmd == "/help") {
+        reply = "[FO2MP] /kick <name|#>, /ban <name|#>, /bans, /unban <name|id>";
+    } else if (cmd == "/bans") {
+        auto bans = SteamBridge::Instance().GetBanListSnapshot();
+        if (bans.empty()) {
+            reply = "[FO2MP] Ban list is empty.";
+        } else {
+            reply = "[FO2MP] Banned (" + std::to_string(bans.size()) + "): ";
+            for (size_t i = 0; i < bans.size() && i < 4; ++i) {
+                if (i > 0) reply += ", ";
+                reply += bans[i].second + " (" + std::to_string(bans[i].first) + ")";
+            }
+            if (bans.size() > 4) {
+                reply += " ...";
+            }
+        }
+    } else if (cmd == "/unban") {
+        std::string removed;
+        if (arg.empty()) {
+            reply = "[FO2MP] Usage: /unban <name or SteamID>";
+        } else if (SteamBridge::Instance().UnbanByQuery(arg, &removed)) {
+            reply = "[FO2MP] Unbanned " + removed;
+        } else {
+            reply = "[FO2MP] Not found in ban list.";
+        }
+    } else if (cmd == "/kick" || cmd == "/ban") {
+        const bool doBan = (cmd == "/ban");
+        if (arg.empty()) {
+            reply = doBan ? "[FO2MP] Usage: /ban <name or slot#>" : "[FO2MP] Usage: /kick <name or slot#>";
+        } else {
+            bool allDigits = true;
+            for (char c : arg) {
+                if (!std::isdigit(static_cast<unsigned char>(c))) { allDigits = false; break; }
+            }
+            if (allDigits && arg.size() <= 2) {
+                int slotNum = std::atoi(arg.c_str());
+                reply = HostKickOrBanAtSlot(slotNum, doBan);
+                if (reply.empty()) {
+                    reply = "[FO2MP] Invalid slot number.";
+                }
+            } else {
+                std::string name;
+                uint64_t sid = 0;
+                const bool ok = doBan
+                    ? SteamBridge::Instance().BanPeerByNameOrSlot(arg, &name, &sid)
+                    : SteamBridge::Instance().KickPeerByNameOrSlot(arg, &name, &sid);
+                if (ok) {
+                    reply = doBan
+                        ? ("[FO2MP] Banned " + name + " (" + std::to_string(sid) + ")")
+                        : ("[FO2MP] Kicked " + name);
+                } else {
+                    reply = "[FO2MP] Player not found.";
+                }
+            }
+        }
+    } else {
+        reply = "[FO2MP] Unknown command. Type /help";
+    }
+
+    reinterpret_cast<fn_lua_pushstring_t>(kAddr_lua_pushstring)(L, reply.c_str());
+    return 1;
+}
+
 // Always register FO2MP_* globals on L without caching lua_State* pointers:
 // FlatOut 2 destroys and recreates the menu lua_State at the exact same heap address
 // when returning from a race/derby to the lobby, so pointer caching leaves FO2MP_* nil!
@@ -1764,12 +1934,16 @@ void RegisterAllLuaFunctions(lua_State* L) {
     RegisterLuaFunction(L, "FO2MP_GetUpdateVersion", &Lua_FO2MP_GetUpdateVersion);
     RegisterLuaFunction(L, "FO2MP_GetCurrentVersion", &Lua_FO2MP_GetCurrentVersion);
     RegisterLuaFunction(L, "FO2MP_PopJoinNotice", &Lua_FO2MP_PopJoinNotice);
+    RegisterLuaFunction(L, "FO2MP_HostKickPlayer", &Lua_FO2MP_HostKickPlayer);
+    RegisterLuaFunction(L, "FO2MP_HostBanPlayer", &Lua_FO2MP_HostBanPlayer);
+    RegisterLuaFunction(L, "FO2MP_HostChatCommand", &Lua_FO2MP_HostChatCommand);
     RegisterLuaFunction(L, "FO2MP_GetBotCount", &Lua_FO2MP_GetBotCount);
     RegisterLuaFunction(L, "FO2MP_AddBot", &Lua_FO2MP_AddBot);
     RegisterLuaFunction(L, "FO2MP_RemoveLastBot", &Lua_FO2MP_RemoveLastBot);
     RegisterLuaFunction(L, "FO2MP_RemoveBotAtIndex", &Lua_FO2MP_RemoveBotAtIndex);
     RegisterLuaFunction(L, "FO2MP_ClearAllBots", &Lua_FO2MP_ClearAllBots);
     RegisterLuaFunction(L, "FO2MP_IsBotIndex", &Lua_FO2MP_IsBotIndex);
+    RegisterLuaFunction(L, "FO2MP_Random", &Lua_FO2MP_Random);
     RegisterLuaFunction(L, "FO2MP_Log", &Lua_FO2MP_Log);
 }
 
@@ -1886,7 +2060,7 @@ bool PatchMultiplayerCreateGame(std::string& src) {
     ok &= ReplaceFirst(
         src,
         "local DerbyDamageLevel=10",
-        "local DerbyDamageLevel=10\r\nlocal AIBots=8\r\nlocal AISkill=9");
+        "local DerbyDamageLevel=10\r\nlocal AIBots=8\r\nlocal AISkill=9\r\nlocal RoomName=10");
 
     ok &= ReplaceFirst(
         src,
@@ -1911,6 +2085,16 @@ bool PatchMultiplayerCreateGame(std::string& src) {
         "\t\t\tL\"AI bot driving difficulty\"\r\n"
         "\t\t})\r\n"
         "\t\tAISkill = table.getn(OptionItems)\r\n"
+        "\t\ttable.insert(OptionItems, {\r\n"
+        "\t\t\tL\"ROOM NAME\",\r\n"
+        "\t\t\t{ (FO2MP_CustomRoomName and FO2MP_CustomRoomName ~= L\"\") and FO2MP_CustomRoomName or PlayerProfile:GetName() },\r\n"
+        "\t\t\t{ 1 },\r\n"
+        "\t\t\t1,\r\n"
+        "\t\t\ttrue,\r\n"
+        "\t\t\tnil,\r\n"
+        "\t\t\tL\"Press Left/Right or Space to enter custom lobby name\"\r\n"
+        "\t\t})\r\n"
+        "\t\tRoomName = table.getn(OptionItems)\r\n"
         "\t\tNumOptions = table.getn(OptionItems)");
 
     ok &= ReplaceFirst(
@@ -1928,7 +2112,84 @@ bool PatchMultiplayerCreateGame(std::string& src) {
         "\t\tif curSkill < 1 then curSkill = 1 elseif curSkill > 4 then curSkill = 4 end\r\n"
         "\t\tSetSelectedItem(AISkill, curSkill)\r\n"
         "\t\tSetEnabled(AISkill, true)\r\n"
+        "\tend\r\n"
+        "\tif RoomName and OptionItems[RoomName] then\r\n"
+        "\t\tOptionItems[RoomName][ItemLabels][1] = (FO2MP_CustomRoomName and FO2MP_CustomRoomName ~= L\"\") and FO2MP_CustomRoomName or PlayerProfile:GetName()\r\n"
+        "\t\tSetSelectedItem(RoomName, 1)\r\n"
+        "\t\tSetEnabled(RoomName, true)\r\n"
         "\tend");
+
+    ok &= ReplaceFirst(
+        src,
+        "local handler = InputHandler { Name=\"inputhandler\" }",
+        "local function FO2MP_OpenRoomNameEditor(menuHandler)\r\n"
+        "\t\tlocal oldBox = wm.GetWindow(\"fo2mp_roomname_box\")\r\n"
+        "\t\tif oldBox then wm.DeactivateWindow(oldBox) end\r\n"
+        "\t\tlocal oldBg = wm.GetWindow(\"fo2mp_roomname_bg\")\r\n"
+        "\t\tif oldBg then wm.DeactivateWindow(oldBg) end\r\n"
+        "\t\tlocal ol = wm.GetWindow(\"optionlist\")\r\n"
+        "\t\tlocal la = wm.GetWindow(\"leftarrow\")\r\n"
+        "\t\tlocal ra = wm.GetWindow(\"rightarrow\")\r\n"
+        "\t\tif ol then ol:HideWindow() end\r\n"
+        "\t\tif la then la:HideWindow() end\r\n"
+        "\t\tif ra then ra:HideWindow() end\r\n"
+        "\t\tlocal bg = Frame { Name=\"fo2mp_roomname_bg\", Position=POS(0,0), Size=SIZE(640,480), Color={0,0,0,0.75*MAX_VERTEXCOLOR_A}, DrawBackgroundColor=TRUE }\r\n"
+        "\t\twm.ActivateWindow(bg)\r\n"
+        "\t\tlocal box = Frame { Name=\"fo2mp_roomname_box\", Position=POS(145,180), Size=SIZE(350,112), Color={12,12,12,0.95*MAX_VERTEXCOLOR_A}, DrawBackgroundColor=TRUE, ShowBorders=TRUE }\r\n"
+        "\t\tStaticText { Title=L\"ENTER ROOM NAME\", Position=POS(20,14), Size=SIZE(310,18), Font=fontmedium(), Color=GetPaletteColor(33), Parent=box }\r\n"
+        "\t\tlocal ed = EditText { Name=\"fo2mp_roomname_ed\", Position=POS(20,46), Size=SIZE(310,20), Font=fontmedium(), Color=GetPaletteColor(34), Parent=box }\r\n"
+        "\t\tStaticText { Title=L\"ENTER: SAVE    ESC: CANCEL\", Position=POS(20,82), Size=SIZE(310,14), Font=fontsmall(), Color={190,190,190,255}, Parent=box }\r\n"
+        "\t\ted:SetTextBufferSize(24)\r\n"
+        "\t\twm.ActivateWindow(box)\r\n"
+        "\t\ted:ShowWindow()\r\n"
+        "\t\tlocal function closeEditor()\r\n"
+        "\t\t\ted:ResetTextBuffer()\r\n"
+        "\t\t\ted:HideWindow()\r\n"
+        "\t\t\twm.DeactivateWindow(box)\r\n"
+        "\t\t\twm.DeactivateWindow(bg)\r\n"
+        "\t\t\tif ol then ol:ShowWindow() end\r\n"
+        "\t\t\tif la then la:ShowWindow() end\r\n"
+        "\t\t\tif ra then ra:ShowWindow() end\r\n"
+        "\t\t\tmenuHandler:SetFocus()\r\n"
+        "\t\tend\r\n"
+        "\t\ted.onEsc = function()\r\n"
+        "\t\t\tcloseEditor()\r\n"
+        "\t\tend\r\n"
+        "\t\ted.onTextEntered = function()\r\n"
+        "\t\t\tlocal txt = ed:GetTextBufferUnicode()\r\n"
+        "\t\t\tif txt and txt ~= L\"\" then\r\n"
+        "\t\t\t\tFO2MP_CustomRoomName = txt\r\n"
+        "\t\t\telse\r\n"
+        "\t\t\t\tFO2MP_CustomRoomName = nil\r\n"
+        "\t\t\tend\r\n"
+        "\t\t\tif RoomName and OptionItems[RoomName] then\r\n"
+        "\t\t\t\tOptionItems[RoomName][ItemLabels][1] = (FO2MP_CustomRoomName and FO2MP_CustomRoomName ~= L\"\") and FO2MP_CustomRoomName or PlayerProfile:GetName()\r\n"
+        "\t\t\t\toptionlist:Refresh()\r\n"
+        "\t\t\t\tUpdateArrows(self)\r\n"
+        "\t\t\tend\r\n"
+        "\t\t\tcloseEditor()\r\n"
+        "\t\tend\r\n"
+        "\t\ted:SetFocus()\r\n"
+        "\tend\r\n"
+        "\tlocal handler = InputHandler { Name=\"inputhandler\" }");
+
+    ok &= ReplaceFirst(
+        src,
+        "elseif VirtualKey == KeyCodes[\"BUTTON_LEFT\"] then",
+        "elseif selectedRow == RoomName and (VirtualKey == KeyCodes[\"BUTTON_LEFT\"] or VirtualKey == KeyCodes[\"BUTTON_RIGHT\"] or Character == 32) then\r\n"
+        "\t\t\tFO2MP_OpenRoomNameEditor(handler)\r\n"
+        "\t\t\tplaymenusound_action()\r\n"
+        "\t\telseif VirtualKey == KeyCodes[\"BUTTON_LEFT\"] then");
+
+    ok &= ReplaceFirst(
+        src,
+        "info.SessionName = PlayerProfile:GetName()",
+        "info.SessionName = (FO2MP_CustomRoomName and FO2MP_CustomRoomName ~= L\"\") and FO2MP_CustomRoomName or PlayerProfile:GetName()");
+
+    ok &= ReplaceFirst(
+        src,
+        "info.SessionName = PlayerProfile:GetName()",
+        "info.SessionName = (FO2MP_CustomRoomName and FO2MP_CustomRoomName ~= L\"\") and FO2MP_CustomRoomName or PlayerProfile:GetName()");
 
     ok &= ReplaceFirst(
         src,
@@ -1940,6 +2201,14 @@ bool PatchMultiplayerCreateGame(std::string& src) {
         "\tif AISkill and FO2MP_SetBotSkill then\r\n"
         "\t\tFO2MP_SetBotSkill(GetSelectedItemValue(AISkill))\r\n"
         "\tend");
+
+    ok &= ReplaceFirst(
+        src,
+        "function menu_multiplayer_creategame.update(self, time)\r\n\tself.parent:update(self, time)",
+        "function menu_multiplayer_creategame.update(self, time)\r\n"
+        "\tself.parent:update(self, time)\r\n"
+        "\tlocal _rnEd = wm.GetWindow(\"fo2mp_roomname_ed\")\r\n"
+        "\tif _rnEd then _rnEd:ProcessKeyQueue() end");
 
     return ok;
 }
@@ -2380,6 +2649,12 @@ function FO2MP_SyncBotsInLobby(forceRefresh)
 		carPool = { { index = 0 } }
 		poolSize = 1
 	end
+	if poolSize > 1 and FO2MP_Random then
+		for idx = poolSize, 2, -1 do
+			local j = FO2MP_Random(idx)
+			carPool[idx], carPool[j] = carPool[j], carPool[idx]
+		end
+	end
 
 	local botUpgrade = info.CarUpgrades
 	if botUpgrade == SessionInfo.CarUpgrades.Any then
@@ -2421,7 +2696,7 @@ bool PatchMultiplayerLobby(std::string& src) {
         "function EnterLobby(backmenu)",
         std::string(kLuaBotSyncSnippet) + "\r\nfunction EnterLobby(backmenu)");
 
-    // 2. Host clicking Kick on a bot removes the bot immediately instead of starting a kick vote
+    // 2. Host clicking Kick immediately removes bots or kicks human players (no vote delay)
     ok &= ReplaceFirst(
         src,
         "local function StartKickVote(playerNum)",
@@ -2434,7 +2709,47 @@ bool PatchMultiplayerLobby(std::string& src) {
         "\t\tMode = LOBBY\r\n"
         "\t\tBuildLobbyMenuButtons()\r\n"
         "\t\treturn\r\n"
+        "\tend\r\n"
+        "\tif Session:IsHost() and playerNum ~= 1 and FO2MP_HostKickPlayer then\r\n"
+        "\t\tlocal _km = FO2MP_HostKickPlayer(playerNum)\r\n"
+        "\t\tif _km and _km ~= \"\" then\r\n"
+        "\t\t\tlocal _tc = Session:GetTextChat()\r\n"
+        "\t\t\tlocal _lp = Session:GetLocalPlayer(1)\r\n"
+        "\t\t\tif _tc and _lp then _tc:AddLocalLine(L(_km), _lp.UId) end\r\n"
+        "\t\tend\r\n"
+        "\t\tMode = LOBBY\r\n"
+        "\t\tBuildLobbyMenuButtons()\r\n"
+        "\t\treturn\r\n"
         "\tend");
+
+    // 2c. Add BAN PLAYER button for host on remote human players in Player Details
+    ok &= ReplaceFirst(
+        src,
+        "table.insert(menu_multiplayer_lobby.items, { ICON_MULTIPLAYER_PLAYER_KICK, function() StartKickVote(playerNum) end, ICON(menu_multiplayer_lobby, \"icon_kick_player\") } )",
+        "table.insert(menu_multiplayer_lobby.items, { ICON_MULTIPLAYER_PLAYER_KICK, function() StartKickVote(playerNum) end, ICON(menu_multiplayer_lobby, \"icon_kick_player\") } )\r\n"
+        "\t\tif Session:IsHost() and playerNum ~= 1 and FO2MP_HostBanPlayer and (not FO2MP_IsBotIndex or not FO2MP_IsBotIndex(playerNum)) then\r\n"
+        "\t\t\ttable.insert(menu_multiplayer_lobby.items, { L\"BAN PLAYER\", function()\r\n"
+        "\t\t\t\tlocal _bm = FO2MP_HostBanPlayer(playerNum)\r\n"
+        "\t\t\t\tif _bm and _bm ~= \"\" then\r\n"
+        "\t\t\t\t\tlocal _tc = Session:GetTextChat()\r\n"
+        "\t\t\t\t\tlocal _lp = Session:GetLocalPlayer(1)\r\n"
+        "\t\t\t\t\tif _tc and _lp then _tc:AddLocalLine(L(_bm), _lp.UId) end\r\n"
+        "\t\t\t\tend\r\n"
+        "\t\t\t\tMode = LOBBY\r\n"
+        "\t\t\t\tBuildLobbyMenuButtons()\r\n"
+        "\t\t\tend, ICON(menu_multiplayer_lobby, \"icon_kick_player\") } )\r\n"
+        "\t\tend");
+
+    // 2d. Intercept host slash commands (/kick, /ban, /bans, /unban, /help) in lobby chat
+    ok &= ReplaceFirst(
+        src,
+        "Session:GetTextChat():AddLocalLine(texteditor:GetTextBufferUnicode(), Session:GetLocalPlayer(1).UId)",
+        "local _cmdReply = (Session:IsHost() and FO2MP_HostChatCommand) and FO2MP_HostChatCommand(texteditor:GetTextBuffer()) or \"\"\r\n"
+        "\t\t\tif _cmdReply and _cmdReply ~= \"\" then\r\n"
+        "\t\t\t\tSession:GetTextChat():AddLocalLine(L(_cmdReply), Session:GetLocalPlayer(1).UId)\r\n"
+        "\t\t\telse\r\n"
+        "\t\t\t\tSession:GetTextChat():AddLocalLine(texteditor:GetTextBufferUnicode(), Session:GetLocalPlayer(1).UId)\r\n"
+        "\t\t\tend");
 
     // 2b. In Player Details, bots only show Kick (avoids GameSpy players list lookup on bot UId)
     ok &= ReplaceFirst(

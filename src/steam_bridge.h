@@ -84,6 +84,12 @@ public:
     int GetCurrentLobbyPingMs() const;
     std::string PopJoinNotice();
 
+    // Host kick/ban moderation (persisted in fo2mp_bans.txt by SteamID64)
+    bool KickPeerByNameOrSlot(const std::string& query, std::string* outName, uint64_t* outSteamId);
+    bool BanPeerByNameOrSlot(const std::string& query, std::string* outName, uint64_t* outSteamId);
+    bool UnbanByQuery(const std::string& query, std::string* outRemoved);
+    std::vector<std::pair<uint64_t, std::string>> GetBanListSnapshot() const;
+
 private:
     SteamBridge() = default;
     ~SteamBridge() = default;

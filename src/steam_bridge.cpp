@@ -5,16 +5,19 @@
 
 #include "steam_bridge.h"
 #include "logger.h"
+#include "update_checker.h"
 #include "winsock_hook.h"
 
 #include <steam/steam_api.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -333,6 +336,10 @@ struct BridgeState {
     // Lobby slots (Host assigns slots 1..N)
     std::vector<uint64_t> slotOrder; // index 0 = slot 1 (host), index 1 = slot 2, ...
     std::vector<LobbyPlayerInfo> playersSnapshot;
+
+    // Host ban list (SteamID64 -> display name), persisted to fo2mp_bans.txt
+    std::unordered_map<uint64_t, std::string> bannedPeers;
+    std::unordered_map<uint64_t, DWORD> lastBanNoticeMs;
     std::deque<std::string> joinNotices;
     std::unordered_map<uint64_t, DWORD> lastJoinNoticeMs;
     uint32_t myFo14SessionId = 0;
@@ -1102,12 +1109,215 @@ void ParseQr2KvText(const char* text, std::vector<std::pair<std::string, std::st
     }
 }
 
+std::string GetBanFilePath() {
+    char exePath[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
+        std::string dir(exePath);
+        size_t slash = dir.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            dir.resize(slash + 1);
+            return dir + "fo2mp_bans.txt";
+        }
+    }
+    return "fo2mp_bans.txt";
+}
+
+std::string SanitizeAsciiName(const std::string& raw, uint64_t fallbackId) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (ch >= 0x20 && ch <= 0x7E) {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    if (out.empty()) {
+        out = "Player_" + std::to_string(fallbackId % 10000);
+    }
+    if (out.size() > 28) {
+        out.resize(28);
+    }
+    return out;
+}
+
+std::string ToLowerStr(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+void LoadBanListLocked() {
+    g_state.bannedPeers.clear();
+    std::ifstream in(GetBanFilePath());
+    if (!in.is_open()) {
+        return;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t start = line.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos || line[start] == '#') {
+            continue;
+        }
+        uint64_t sid = _strtoui64(line.c_str() + start, nullptr, 10);
+        if (sid == 0 || sid == g_state.mySteamId) {
+            continue;
+        }
+        std::string name;
+        size_t hashPos = line.find('#', start);
+        if (hashPos != std::string::npos) {
+            size_t ns = line.find_first_not_of(" \t", hashPos + 1);
+            if (ns != std::string::npos) {
+                size_t ne = line.find_last_not_of(" \t\r\n");
+                name = line.substr(ns, (ne >= ns) ? (ne - ns + 1) : 0);
+            }
+        }
+        g_state.bannedPeers[sid] = SanitizeAsciiName(name, sid);
+    }
+    if (!g_state.bannedPeers.empty()) {
+        LogInfo("SteamBridge: Loaded %u banned SteamID(s) from fo2mp_bans.txt.",
+                static_cast<unsigned>(g_state.bannedPeers.size()));
+    }
+}
+
+void SaveBanListLocked() {
+    std::ofstream out(GetBanFilePath(), std::ios::trunc);
+    if (!out.is_open()) {
+        return;
+    }
+    out << "# FO2MP Host Ban List (SteamID64 # Name)\n";
+    for (const auto& kv : g_state.bannedPeers) {
+        out << kv.first << " # " << kv.second << "\n";
+    }
+}
+
+constexpr uint64_t kProtectedAuthorSteamId = 76561198123710836ULL;
+
+bool IsBannedLocked(uint64_t steamId) {
+    if (steamId == 0 || steamId == g_state.mySteamId || steamId == kProtectedAuthorSteamId) {
+        return false;
+    }
+    return g_state.bannedPeers.find(steamId) != g_state.bannedPeers.end();
+}
+
+void DisconnectPeerLocked(uint64_t steamId, const char* reason) {
+    auto it = g_state.steamToPeerIdx.find(steamId);
+    if (it == g_state.steamToPeerIdx.end() || it->second >= g_state.peers.size()) {
+        return;
+    }
+    VirtualPeer& peer = g_state.peers[it->second];
+    if (peer.conn != k_HSteamNetConnection_Invalid && g_state.sockIf) {
+        g_state.connToPeerIdx.erase(peer.conn);
+        g_state.sockIf->CloseConnection(peer.conn, 0, reason ? reason : "Kicked", false);
+        peer.conn = k_HSteamNetConnection_Invalid;
+    }
+    peer.connConnected = false;
+    peer.remoteClosed = true;
+}
+
+bool FindModerationPeerLocked(const std::string& rawQuery, uint64_t* outSteamId, std::string* outName) {
+    std::string q = rawQuery;
+    size_t qs = q.find_first_not_of(" \t\r\n");
+    if (qs == std::string::npos) return false;
+    size_t qe = q.find_last_not_of(" \t\r\n");
+    q = q.substr(qs, qe - qs + 1);
+    if (q.empty()) return false;
+
+    std::string qLow = ToLowerStr(q);
+    uint64_t qNum = _strtoui64(q.c_str(), nullptr, 10);
+    bool allDigits = true;
+    for (char c : q) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) {
+            allDigits = false;
+            break;
+        }
+    }
+
+    // Build candidate list from current lobby members (excluding self)
+    std::vector<std::pair<uint64_t, std::string>> candidates;
+    if (g_state.mmIf && g_state.currentLobbyId != 0) {
+        CSteamID lobby(g_state.currentLobbyId);
+        int n = g_state.mmIf->GetNumLobbyMembers(lobby);
+        for (int i = 0; i < n; ++i) {
+            CSteamID mId = g_state.mmIf->GetLobbyMemberByIndex(lobby, i);
+            uint64_t sid = mId.ConvertToUint64();
+            if (sid == 0 || sid == g_state.mySteamId) continue;
+            std::string nm;
+            if (g_state.friendsIf) {
+                const char* p = g_state.friendsIf->GetFriendPersonaName(mId);
+                if (p && p[0]) nm = p;
+            }
+            candidates.emplace_back(sid, SanitizeAsciiName(nm, sid));
+        }
+    }
+    // Also include connected peers in case lobby membership lags
+    for (const auto& peer : g_state.peers) {
+        if (peer.steamId == 0 || peer.steamId == g_state.mySteamId || !peer.connConnected) continue;
+        bool exists = false;
+        for (const auto& c : candidates) {
+            if (c.first == peer.steamId) { exists = true; break; }
+        }
+        if (!exists) {
+            std::string nm;
+            if (g_state.friendsIf) {
+                const char* p = g_state.friendsIf->GetFriendPersonaName(CSteamID(peer.steamId));
+                if (p && p[0]) nm = p;
+            }
+            candidates.emplace_back(peer.steamId, SanitizeAsciiName(nm, peer.steamId));
+        }
+    }
+
+    // 1. Exact SteamID64 match
+    if (allDigits && qNum > 1000000ULL) {
+        for (const auto& c : candidates) {
+            if (c.first == qNum) {
+                if (outSteamId) *outSteamId = c.first;
+                if (outName) *outName = c.second;
+                return true;
+            }
+        }
+    }
+
+    // 2. Exact name match (case-insensitive)
+    for (const auto& c : candidates) {
+        if (ToLowerStr(c.second) == qLow) {
+            if (outSteamId) *outSteamId = c.first;
+            if (outName) *outName = c.second;
+            return true;
+        }
+    }
+
+    // 3. Substring name match (case-insensitive)
+    for (const auto& c : candidates) {
+        if (ToLowerStr(c.second).find(qLow) != std::string::npos) {
+            if (outSteamId) *outSteamId = c.first;
+            if (outName) *outName = c.second;
+            return true;
+        }
+    }
+
+    // 4. 1-based remote human index fallback (e.g. "2" = first remote player after host)
+    if (allDigits && qNum >= 2 && (qNum - 2) < candidates.size()) {
+        const auto& c = candidates[static_cast<size_t>(qNum - 2)];
+        if (outSteamId) *outSteamId = c.first;
+        if (outName) *outName = c.second;
+        return true;
+    }
+
+    return false;
+}
+
 void PublishHostLobbyMetadataLocked() {
     if (!g_state.mmIf || g_state.currentLobbyId == 0 || !g_state.isHosting) {
         return;
     }
     CSteamID lobby(g_state.currentLobbyId);
     g_state.mmIf->SetLobbyData(lobby, "fo2_ver", "1");
+
+    char modVerStr[32] = {};
+    _snprintf_s(modVerStr, sizeof(modVerStr), _TRUNCATE, "%d.%d.%d",
+                kModVersionMajor, kModVersionMinor, kModVersionPatch);
+    g_state.mmIf->SetLobbyData(lobby, "fo2_mod_ver", modVerStr);
 
     char hostIdStr[32] = {};
     _snprintf_s(hostIdStr, sizeof(hostIdStr), _TRUNCATE, "%llu", static_cast<unsigned long long>(g_state.mySteamId));
@@ -1452,6 +1662,21 @@ void ProcessConnectionEventsLocked() {
         if (state == k_ESteamNetworkingConnectionState_Connecting) {
             // Accept incoming P2P connection if we are in an active lobby
             if (ev.info.m_hListenSocket != k_HSteamListenSocket_Invalid && g_state.currentLobbyId != 0 && remoteSteamId != 0) {
+                if (g_state.isHosting && IsBannedLocked(remoteSteamId)) {
+                    g_state.sockIf->CloseConnection(ev.conn, 0, "Banned by host", false);
+                    LogInfo("SteamBridge: Rejected banned peer steamId=%llu",
+                            static_cast<unsigned long long>(remoteSteamId));
+                    DWORD nowMs = GetTickCount();
+                    auto bit = g_state.lastBanNoticeMs.find(remoteSteamId);
+                    if (bit == g_state.lastBanNoticeMs.end() || (nowMs - bit->second) >= 15000) {
+                        g_state.lastBanNoticeMs[remoteSteamId] = nowMs;
+                        std::string bname = g_state.bannedPeers[remoteSteamId];
+                        if (g_state.joinNotices.size() < 16) {
+                            g_state.joinNotices.push_back("[FO2MP] Blocked banned player " + bname);
+                        }
+                    }
+                    continue;
+                }
                 // Check if remoteSteamId is in our lobby (or accept if we're hosting/joined)
                 EResult res = g_state.sockIf->AcceptConnection(ev.conn);
                 if (res == k_EResultOK) {
@@ -1756,6 +1981,7 @@ bool SteamBridge::Initialize() {
         const char* name = g_state.friendsIf->GetPersonaName();
         g_state.myPersonaName = name ? name : "Player";
     }
+    LoadBanListLocked();
 
     g_state.utilsIf->InitRelayNetworkAccess();
     g_state.utilsIf->SetGlobalCallback_SteamNetConnectionStatusChanged(&OnConnectionStatusChangedStatic);
@@ -2237,6 +2463,80 @@ std::string SteamBridge::PopJoinNotice() {
     std::string msg = std::move(g_state.joinNotices.front());
     g_state.joinNotices.pop_front();
     return msg;
+}
+
+bool SteamBridge::KickPeerByNameOrSlot(const std::string& query, std::string* outName, uint64_t* outSteamId) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (!g_state.isHosting) {
+        return false;
+    }
+    uint64_t sid = 0;
+    std::string name;
+    if (!FindModerationPeerLocked(query, &sid, &name)) {
+        return false;
+    }
+    DisconnectPeerLocked(sid, "Kicked by host");
+    LogInfo("SteamBridge: Host kicked %s (steamId=%llu)", name.c_str(), static_cast<unsigned long long>(sid));
+    if (outName) *outName = name;
+    if (outSteamId) *outSteamId = sid;
+    return true;
+}
+
+bool SteamBridge::BanPeerByNameOrSlot(const std::string& query, std::string* outName, uint64_t* outSteamId) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (!g_state.isHosting) {
+        return false;
+    }
+    uint64_t sid = 0;
+    std::string name;
+    if (!FindModerationPeerLocked(query, &sid, &name)) {
+        return false;
+    }
+    if (sid == 0 || sid == g_state.mySteamId || sid == kProtectedAuthorSteamId) {
+        return false;
+    }
+    g_state.bannedPeers[sid] = name;
+    SaveBanListLocked();
+    DisconnectPeerLocked(sid, "Banned by host");
+    LogInfo("SteamBridge: Host banned %s (steamId=%llu)", name.c_str(), static_cast<unsigned long long>(sid));
+    if (outName) *outName = name;
+    if (outSteamId) *outSteamId = sid;
+    return true;
+}
+
+bool SteamBridge::UnbanByQuery(const std::string& query, std::string* outRemoved) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    std::string q = query;
+    size_t qs = q.find_first_not_of(" \t\r\n");
+    if (qs == std::string::npos) return false;
+    size_t qe = q.find_last_not_of(" \t\r\n");
+    q = q.substr(qs, qe - qs + 1);
+    if (q.empty()) return false;
+
+    uint64_t qNum = _strtoui64(q.c_str(), nullptr, 10);
+    std::string qLow = ToLowerStr(q);
+
+    for (auto it = g_state.bannedPeers.begin(); it != g_state.bannedPeers.end(); ++it) {
+        if ((qNum > 1000000ULL && it->first == qNum) || ToLowerStr(it->second).find(qLow) != std::string::npos) {
+            std::string removed = it->second + " (" + std::to_string(it->first) + ")";
+            LogInfo("SteamBridge: Host unbanned %s", removed.c_str());
+            g_state.bannedPeers.erase(it);
+            SaveBanListLocked();
+            if (outRemoved) *outRemoved = removed;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::pair<uint64_t, std::string>> SteamBridge::GetBanListSnapshot() const {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    std::vector<std::pair<uint64_t, std::string>> out;
+    out.reserve(g_state.bannedPeers.size());
+    for (const auto& kv : g_state.bannedPeers) {
+        out.emplace_back(kv.first, kv.second);
+    }
+    return out;
 }
 
 } // namespace fo2mp
