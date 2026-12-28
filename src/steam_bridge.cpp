@@ -351,7 +351,7 @@ struct BridgeState {
     DWORD acBaseTickMs = 0;
     uint64_t acBaseWallMs = 0;
     int acSpeedhackStrikes = 0;
-    uint64_t acBaselineTextHash = 0;
+    bool acTriggered = false;
     uint32_t myFo14SessionId = 0;
     DWORD lastPingSyncMs = 0;
     DWORD lastRttLogMs = 0;
@@ -474,6 +474,7 @@ void LeaveAndResetSessionLocked() {
     g_state.joinLogCount = 0;
     g_state.lastRttLogMs = 0;
     g_state.nameLogBudget = 20;
+    g_state.acTriggered = false;
 
     CloseAllPeersLocked();
 
@@ -2067,30 +2068,6 @@ uint64_t GetWallClockMs() {
     return ui.QuadPart / 10000ULL;
 }
 
-uint64_t HashExeTextSection() {
-    HMODULE exe = GetModuleHandleA(nullptr);
-    if (!exe) return 0;
-    const auto* base = reinterpret_cast<const uint8_t*>(exe);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-    const auto* sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-        if (std::memcmp(sec[i].Name, ".text", 5) == 0 && sec[i].Misc.VirtualSize > 0) {
-            const uint8_t* ptr = base + sec[i].VirtualAddress;
-            const size_t sz = sec[i].Misc.VirtualSize;
-            uint64_t h = 14695981039346656037ULL;
-            for (size_t j = 0; j < sz; ++j) {
-                h ^= ptr[j];
-                h *= 1099511628211ULL;
-            }
-            return h;
-        }
-    }
-    return 0;
-}
-
 bool DetectCheatProcessRunning(std::string* outProcName) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) {
@@ -2137,6 +2114,7 @@ void CheckAntiCheatLocked(DWORD nowMs) {
     if (DetectCheatProcessRunning(&cheatProc)) {
         LogInfo("AntiCheat: Detected forbidden process '%s' during multiplayer!", cheatProc.c_str());
         LeaveAndResetSessionLocked();
+        g_state.acTriggered = true;
         g_state.disconnectReason = "ANTI-CHEAT: CLOSE CHEAT ENGINE / TRAINER TO PLAY ONLINE.";
         return;
     }
@@ -2155,6 +2133,7 @@ void CheckAntiCheatLocked(DWORD nowMs) {
                         static_cast<unsigned long long>(wallDelta));
                 if (g_state.acSpeedhackStrikes >= 2) {
                     LeaveAndResetSessionLocked();
+                    g_state.acTriggered = true;
                     g_state.disconnectReason = "ANTI-CHEAT: SPEEDHACK DETECTED.";
                     return;
                 }
@@ -2165,21 +2144,6 @@ void CheckAntiCheatLocked(DWORD nowMs) {
     }
     g_state.acBaseTickMs = nowMs;
     g_state.acBaseWallMs = wallMs;
-
-    // 3. Runtime .text code integrity check (catches trainers patching nitro/physics mid-session)
-    const uint64_t curHash = HashExeTextSection();
-    if (curHash != 0) {
-        if (g_state.acBaselineTextHash == 0) {
-            g_state.acBaselineTextHash = curHash;
-        } else if (curHash != g_state.acBaselineTextHash) {
-            LogInfo("AntiCheat: FlatOut2.exe .text integrity mismatch (base=%llx cur=%llx)!",
-                    static_cast<unsigned long long>(g_state.acBaselineTextHash),
-                    static_cast<unsigned long long>(curHash));
-            LeaveAndResetSessionLocked();
-            g_state.disconnectReason = "ANTI-CHEAT: GAME MEMORY MODIFICATION DETECTED.";
-            return;
-        }
-    }
 }
 
 void WorkerThreadProc() {
@@ -2532,6 +2496,9 @@ void SteamBridge::SendToVirtualIp(uint32_t destIpNet, uint16_t destPortHost, con
     }
 
     // If client hasn't joined this peer's Steam Lobby yet, join it now!
+    if (g_state.acTriggered) {
+        return;
+    }
     if (peer.lobbyId != 0 && g_state.currentLobbyId != peer.lobbyId && g_state.pendingJoinLobbyId != peer.lobbyId && g_state.mmIf) {
         if (g_state.currentLobbyId != 0) {
             g_state.mmIf->LeaveLobby(CSteamID(g_state.currentLobbyId));
