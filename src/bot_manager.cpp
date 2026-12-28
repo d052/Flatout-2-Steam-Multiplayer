@@ -3678,8 +3678,8 @@ bool InstallEarlySlotPatches() {
         return false;
     }
 
-    // Static 50 Hz (0.02s) minimum packet send interval (replaces vanilla 0.03s / 33 Hz cap)
-    static const float s_minSendIntervalSec = 0.02f;
+    // Static ~70 Hz (0.014s) minimum packet send interval (replaces vanilla 0.03s / 33 Hz cap)
+    static const float s_minSendIntervalSec = 0.014f;
     const uint32_t minIntervalAddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&s_minSendIntervalSec));
 
     struct DwordPatch { uintptr_t addr; uint32_t orig; uint32_t repl; };
