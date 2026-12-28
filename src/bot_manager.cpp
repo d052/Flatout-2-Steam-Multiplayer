@@ -1815,6 +1815,11 @@ int __cdecl Lua_FO2MP_PopDisconnectReason(lua_State* L) {
     return 1;
 }
 
+int __cdecl Lua_FO2MP_GetExpectedHumanCount(lua_State* L) {
+    LuaPushNumber(L, static_cast<float>(SteamBridge::Instance().GetExpectedHumanCount()));
+    return 1;
+}
+
 std::string HostKickOrBanAtSlot(int idx1, bool doBan) {
     uint8_t* sess = GetSession();
     if (!IsHostActive(sess) || idx1 <= 1) {
@@ -1990,6 +1995,7 @@ void RegisterAllLuaFunctions(lua_State* L) {
     RegisterLuaFunction(L, "FO2MP_GetCurrentVersion", &Lua_FO2MP_GetCurrentVersion);
     RegisterLuaFunction(L, "FO2MP_PopJoinNotice", &Lua_FO2MP_PopJoinNotice);
     RegisterLuaFunction(L, "FO2MP_PopDisconnectReason", &Lua_FO2MP_PopDisconnectReason);
+    RegisterLuaFunction(L, "FO2MP_GetExpectedHumanCount", &Lua_FO2MP_GetExpectedHumanCount);
     RegisterLuaFunction(L, "FO2MP_HostKickPlayer", &Lua_FO2MP_HostKickPlayer);
     RegisterLuaFunction(L, "FO2MP_HostBanPlayer", &Lua_FO2MP_HostBanPlayer);
     RegisterLuaFunction(L, "FO2MP_HostChatCommand", &Lua_FO2MP_HostChatCommand);
@@ -2647,11 +2653,19 @@ function FO2MP_SyncBotsInLobby(forceRefresh)
 	local humanCount = totalPlayers - curBots
 	if humanCount < 1 then humanCount = 1 end
 
+	local expectedHumans = humanCount
+	if FO2MP_GetExpectedHumanCount then
+		local eh = FO2MP_GetExpectedHumanCount()
+		if eh and eh > expectedHumans then
+			expectedHumans = eh
+		end
+	end
+
 	local maxSlots = info.MaxPublicSlots + info.MaxPrivateSlots
 	if maxSlots > 15 then maxSlots = 15 end
 	if maxSlots < 2 then maxSlots = 2 end
 
-	local maxBotsAllowed = maxSlots - humanCount
+	local maxBotsAllowed = maxSlots - expectedHumans
 	if maxBotsAllowed < 0 then maxBotsAllowed = 0 end
 
 	local targetBots = desired

@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fo2mp {
@@ -2507,6 +2508,32 @@ std::string SteamBridge::PopJoinNotice() {
     std::string msg = std::move(g_state.joinNotices.front());
     g_state.joinNotices.pop_front();
     return msg;
+}
+
+int SteamBridge::GetExpectedHumanCount() const {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (!g_state.isHosting || g_state.currentLobbyId == 0) {
+        return 1;
+    }
+    std::unordered_set<uint64_t> remoteHumans;
+    if (g_state.mmIf) {
+        CSteamID lobby(g_state.currentLobbyId);
+        int n = g_state.mmIf->GetNumLobbyMembers(lobby);
+        for (int i = 0; i < n; ++i) {
+            uint64_t sid = g_state.mmIf->GetLobbyMemberByIndex(lobby, i).ConvertToUint64();
+            if (sid != 0 && sid != g_state.mySteamId && !IsBannedLocked(sid)) {
+                remoteHumans.insert(sid);
+            }
+        }
+    }
+    for (const auto& peer : g_state.peers) {
+        if (peer.steamId != 0 && peer.steamId != g_state.mySteamId &&
+            peer.conn != k_HSteamNetConnection_Invalid && !peer.remoteClosed &&
+            !IsBannedLocked(peer.steamId)) {
+            remoteHumans.insert(peer.steamId);
+        }
+    }
+    return 1 + static_cast<int>(remoteHumans.size());
 }
 
 std::string SteamBridge::PopDisconnectReason() {

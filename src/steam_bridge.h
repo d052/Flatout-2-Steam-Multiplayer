@@ -82,6 +82,7 @@ public:
     bool IsInLobby() const;
     std::string GetCurrentRoomName() const;
     int GetCurrentLobbyPingMs() const;
+    int GetExpectedHumanCount() const;
     std::string PopJoinNotice();
     std::string PopDisconnectReason();
 

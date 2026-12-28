@@ -288,6 +288,14 @@ std::string FormatQr2FieldValue(const DiscoveredLobbyInfo& lobby, const char* ke
     if (k == "numplayers") {
         int qrNum = !val.empty() ? std::atoi(val.c_str()) : 0;
         int total = (std::max)((std::max)(1, lobby.memberCount + lobby.botCount), qrNum);
+        std::string qrMax = FindQr2Field(lobby, "maxplayers");
+        int maxPlayers = !qrMax.empty() ? std::atoi(qrMax.c_str()) : lobby.maxMembers;
+        if (maxPlayers <= 0) maxPlayers = 8;
+        // If lobby is only full because of AI bots, report maxPlayers - 1 so clients can join
+        // and the host automatically frees a bot slot for the incoming player.
+        if (!lobby.inRace && lobby.botCount > 0 && lobby.memberCount < maxPlayers && total >= maxPlayers) {
+            total = maxPlayers - 1;
+        }
         return std::to_string(total);
     }
     if (k == "maxplayers") {
