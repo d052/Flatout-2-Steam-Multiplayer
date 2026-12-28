@@ -1463,6 +1463,14 @@ void SyncLobbySlotsAndPingsLocked(DWORD nowMs) {
     }
     CSteamID lobby(g_state.currentLobbyId);
     CSteamID owner = g_state.mmIf->GetLobbyOwner(lobby);
+    if (!g_state.isHosting && owner.IsValid() && owner.ConvertToUint64() == g_state.mySteamId) {
+        LogInfo("SteamBridge: Original host left lobby %llu (zombie lobby), hiding & leaving.",
+                static_cast<unsigned long long>(g_state.currentLobbyId));
+        g_state.mmIf->SetLobbyJoinable(lobby, false);
+        g_state.mmIf->SetLobbyData(lobby, "fo2_ver", "");
+        LeaveAndResetSessionLocked();
+        return;
+    }
     int numMembers = g_state.mmIf->GetNumLobbyMembers(lobby);
     uint8_t subnet = SubnetForLobby(g_state.currentLobbyId);
 
@@ -1659,6 +1667,18 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
             g_state.pendingJoinLobbyId = 0;
 
             if (ok && !failed && res.m_EChatRoomEnterResponse == k_EChatRoomEnterResponseSuccess) {
+                CSteamID joinedLobby(res.m_ulSteamIDLobby);
+                CSteamID owner = g_state.mmIf->GetLobbyOwner(joinedLobby);
+                const char* fo2HostStr = g_state.mmIf->GetLobbyData(joinedLobby, "fo2_host");
+                uint64_t fo2HostId = fo2HostStr ? _strtoui64(fo2HostStr, nullptr, 10) : 0;
+                if (fo2HostId != 0 && owner.IsValid() && owner.ConvertToUint64() != fo2HostId) {
+                    LogInfo("SteamBridge: Joined orphaned/zombie lobby %llu (fo2_host=%llu != owner=%llu), leaving!",
+                            static_cast<unsigned long long>(res.m_ulSteamIDLobby),
+                            static_cast<unsigned long long>(fo2HostId),
+                            static_cast<unsigned long long>(owner.ConvertToUint64()));
+                    g_state.mmIf->LeaveLobby(joinedLobby);
+                    return;
+                }
                 g_state.currentLobbyId = res.m_ulSteamIDLobby;
                 g_state.currentSubnet = SubnetForLobby(g_state.currentLobbyId);
                 if (g_state.invitedLobbyId == g_state.currentLobbyId) {
@@ -1669,7 +1689,6 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
                 LogInfo("SteamBridge: Joined Steam Lobby %llu!",
                         static_cast<unsigned long long>(g_state.currentLobbyId));
 
-                CSteamID owner = g_state.mmIf->GetLobbyOwner(CSteamID(g_state.currentLobbyId));
                 if (owner.IsValid() && owner.ConvertToUint64() != g_state.mySteamId) {
                     size_t idx = EnsurePeerLocked(
                         owner.ConvertToUint64(),
@@ -1711,6 +1730,12 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
                     uint64_t hostSteamId = hostStr ? _strtoui64(hostStr, nullptr, 10) : 0;
                     std::vector<uint8_t> advBytes = HexToBytes(advHex);
                     if (hostSteamId == 0 || advBytes.size() < 40) {
+                        continue;
+                    }
+                    // Skip zombie lobbies where the original host left and Steam migrated LobbyOwner to a client
+                    CSteamID ownerId = g_state.mmIf->GetLobbyOwner(lobby);
+                    if (ownerId.IsValid() && ownerId.ConvertToUint64() != 0 &&
+                        ownerId.ConvertToUint64() != hostSteamId) {
                         continue;
                     }
 
