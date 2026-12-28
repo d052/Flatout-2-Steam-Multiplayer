@@ -1480,7 +1480,10 @@ void SyncLobbySlotsAndPingsLocked(DWORD nowMs) {
         std::vector<uint64_t> present;
         present.reserve(static_cast<size_t>(numMembers));
         for (int i = 0; i < numMembers; ++i) {
-            present.push_back(g_state.mmIf->GetLobbyMemberByIndex(lobby, i).ConvertToUint64());
+            uint64_t sid = g_state.mmIf->GetLobbyMemberByIndex(lobby, i).ConvertToUint64();
+            if (sid != 0) {
+                present.push_back(sid);
+            }
         }
 
         // Keep existing order for members still present, remove departed

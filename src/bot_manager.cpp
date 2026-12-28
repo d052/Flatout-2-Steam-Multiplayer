@@ -2753,7 +2753,16 @@ function FO2MP_SyncBotsInLobby(forceRefresh)
 
 	if curBots <= 0 then
 		FO2MP_LastBotSig = nil
+		if changedCount and wm and wm.GetWindow then
+			local _lb = wm.GetWindow("list")
+			if _lb then _lb:SetNumRows(Session:GetNumPlayers()) end
+		end
 		return
+	end
+
+	if changedCount and wm and wm.GetWindow then
+		local _lb = wm.GetWindow("list")
+		if _lb then _lb:SetNumRows(Session:GetNumPlayers()) end
 	end
 
 	local hostPlayer = Session:GetLocalPlayer(1)
@@ -2927,11 +2936,24 @@ bool PatchMultiplayerLobby(std::string& src) {
         "\tend\r\n\r\n"
         "\tif not SessionError and (Session:GetProgress() == \"FAILED\" or Session:GetProgress() == \"NET_ERROR\") then");
 
+    // 5b. Guard list.onNeedData against stale row index > Session:GetNumPlayers() (prevents crash on bot removal)
+    ReplaceFirst(
+        src,
+        "local player=Session:GetPlayer(RowNr)",
+        "if RowNr < 1 or RowNr > Session:GetNumPlayers() then return end\r\n\t\tlocal player=Session:GetPlayer(RowNr)");
+
+    // 5c. Run FO2MP_SyncBotsInLobby BEFORE SetNumRows(numplayers) so list never renders a removed bot row
+    ok &= ReplaceFirst(
+        src,
+        "local numplayers = Session:GetNumPlayers()\r\n\tSetNumRows(numplayers)",
+        "if FO2MP_SyncBotsInLobby then FO2MP_SyncBotsInLobby(false) end\r\n"
+        "\tlocal numplayers = Session:GetNumPlayers()\r\n"
+        "\tSetNumRows(numplayers)");
+
     ok &= ReplaceFirst(
         src,
         "local sessionchanged = Session:HasSessionChanged()",
-        "if FO2MP_SyncBotsInLobby then FO2MP_SyncBotsInLobby(false) end\r\n"
-        "\tif FO2MP_PopJoinNotice and Session and Session:IsHost() then\r\n"
+        "if FO2MP_PopJoinNotice and Session and Session:IsHost() then\r\n"
         "\t\tlocal _jn = FO2MP_PopJoinNotice()\r\n"
         "\t\tif _jn and _jn ~= \"\" then\r\n"
         "\t\t\tlocal _tc = Session:GetTextChat()\r\n"
