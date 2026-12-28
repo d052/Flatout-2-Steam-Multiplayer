@@ -228,11 +228,21 @@ bool InitWinmmProxy() {
         }
         g_winmmProcs[i] = fn ? fn : reinterpret_cast<FARPROC>(&MissingStub);
     }
+    // Enable 1 ms Windows timer resolution so the network thread's 4 ms poll & 14 ms (70 Hz)
+    // send interval aren't quantized to 15.625 ms / 31.25 ms (32 Hz).
+    using fn_timePeriod_t = UINT(WINAPI*)(UINT);
+    if (auto pBegin = reinterpret_cast<fn_timePeriod_t>(GetProcAddress(g_realWinmm, "timeBeginPeriod"))) {
+        pBegin(1);
+    }
     return true;
 }
 
 void ShutdownWinmmProxy() {
     if (g_realWinmm) {
+        using fn_timePeriod_t = UINT(WINAPI*)(UINT);
+        if (auto pEnd = reinterpret_cast<fn_timePeriod_t>(GetProcAddress(g_realWinmm, "timeEndPeriod"))) {
+            pEnd(1);
+        }
         FreeLibrary(g_realWinmm);
         g_realWinmm = nullptr;
     }

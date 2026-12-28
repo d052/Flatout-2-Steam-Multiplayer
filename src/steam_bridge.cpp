@@ -347,6 +347,7 @@ struct BridgeState {
     std::unordered_map<uint64_t, DWORD> lastJoinNoticeMs;
     std::string disconnectReason;
     uint64_t invitedLobbyId = 0;
+    uint64_t lastZombieLobbyId = 0;
     DWORD lastAntiCheatMs = 0;
     DWORD acBaseTickMs = 0;
     uint64_t acBaseWallMs = 0;
@@ -1467,6 +1468,7 @@ void SyncLobbySlotsAndPingsLocked(DWORD nowMs) {
     if (!g_state.isHosting && owner.IsValid() && owner.ConvertToUint64() == g_state.mySteamId) {
         LogInfo("SteamBridge: Original host left lobby %llu (zombie lobby), hiding & leaving.",
                 static_cast<unsigned long long>(g_state.currentLobbyId));
+        g_state.lastZombieLobbyId = g_state.currentLobbyId;
         g_state.mmIf->SetLobbyJoinable(lobby, false);
         g_state.mmIf->SetLobbyData(lobby, "fo2_ver", "");
         LeaveAndResetSessionLocked();
@@ -2500,6 +2502,9 @@ void SteamBridge::SendToVirtualIp(uint32_t destIpNet, uint16_t destPortHost, con
 
     // If client hasn't joined this peer's Steam Lobby yet, join it now!
     if (g_state.acTriggered) {
+        return;
+    }
+    if (peer.lobbyId != 0 && peer.lobbyId == g_state.lastZombieLobbyId) {
         return;
     }
     if (peer.lobbyId != 0 && g_state.currentLobbyId != peer.lobbyId && g_state.pendingJoinLobbyId != peer.lobbyId && g_state.mmIf) {
