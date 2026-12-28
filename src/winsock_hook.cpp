@@ -485,6 +485,17 @@ std::vector<uint8_t> BuildSb2ResponsePacket(const uint8_t* req, int reqLen) {
                     lobby.qr2Fields.size());
             continue; // Skip LAN-only lobbies in Online (GameSpy) server browser
         }
+        std::string qrStateChanged = FindQr2Field(lobby, "statechanged");
+        std::string qrGameMode = FindQr2Field(lobby, "gamemode");
+        std::string qrGameType = FindQr2Field(lobby, "gametype");
+        std::string qrMaxCheck = FindQr2Field(lobby, "maxplayers");
+        if (qrStateChanged == "2" || qrGameMode == "exiting" || qrMaxCheck == "0" || qrGameType.empty()) {
+            LogInfo("SB2-Skip room=\"%s\" host=%llu reason=exiting_or_empty_qr2(sc=%s gm=%s gt=%s max=%s)",
+                    lobby.roomName.c_str(),
+                    static_cast<unsigned long long>(lobby.hostSteamId),
+                    qrStateChanged.c_str(), qrGameMode.c_str(), qrGameType.c_str(), qrMaxCheck.c_str());
+            continue;
+        }
         std::string qrChecksum = FindQr2Field(lobby, "datachecksum");
         bool isModded = (!wantChecksum.empty() && !qrChecksum.empty() && qrChecksum != wantChecksum);
         if (isModded) {

@@ -2401,6 +2401,14 @@ void SteamBridge::OnHostQr2Heartbeat(const uint8_t* data, int len) {
     }
 
     std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (serialized.find("statechanged=2") != std::string::npos ||
+        serialized.find("gamemode=exiting") != std::string::npos) {
+        if (g_state.isHosting) {
+            LogInfo("SteamBridge: QR2 exiting/statechanged=2 received, closing host Steam lobby.");
+            LeaveAndResetSessionLocked();
+        }
+        return;
+    }
     if (serialized != g_state.hostQr2Str) {
         bool firstCapture = g_state.hostQr2Str.empty();
         g_state.hostQr2Str = std::move(serialized);
