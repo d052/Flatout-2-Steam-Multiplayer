@@ -3768,7 +3768,9 @@ bool InstallEarlySlotPatches() {
         *reinterpret_cast<const uint8_t*>(0x0045DC4F) != 0x08 ||
         *reinterpret_cast<const uint8_t*>(0x004EDC84) != 0x08 ||
         *reinterpret_cast<const uint8_t*>(0x0054D26C) != 0x75 ||
-        *reinterpret_cast<const uint8_t*>(0x0054D2FF) != 0x75) {
+        *reinterpret_cast<const uint8_t*>(0x0054D2FF) != 0x75 ||
+        *reinterpret_cast<const uint8_t*>(0x00507685) != 0x6A ||
+        *reinterpret_cast<const uint8_t*>(0x00507686) != 0x14) {
         return false;
     }
     static constexpr uint8_t kSetupUpgradesOrig[9] = {0x83, 0xC0, 0x17, 0x6B, 0xC0, 0x44, 0x8B, 0x04, 0x28};
@@ -3819,6 +3821,9 @@ bool InstallEarlySlotPatches() {
     // instead of aborting with "Out of poolmememory!".
     ok &= PatchByte(0x0054D26C, 0x75, 0xEB);
     ok &= PatchByte(0x0054D2FF, 0x75, 0xEB);
+    // Reduce network send-thread WSAWaitForMultipleEvents timeout from 20 ms (0x14) to 4 ms (0x04)
+    // so the 70 Hz (14 ms) send interval is actually achieved instead of sleeping 20 ms per tick.
+    ok &= PatchByte(0x00507686, 0x14, 0x04);
 
     auto patchJumpStub = [](uintptr_t siteAddr, size_t len, const void* targetFn) -> bool {
         auto* site = reinterpret_cast<uint8_t*>(siteAddr);
