@@ -85,6 +85,8 @@ public:
     int GetExpectedHumanCount() const;
     std::string PopJoinNotice();
     std::string PopDisconnectReason();
+    bool OpenSteamInviteDialog();
+    void ForceDisconnectForAntiCheat(const char* reason);
 
     // Host kick/ban moderation (persisted in fo2mp_bans.txt by SteamID64)
     bool KickPeerByNameOrSlot(const std::string& query, std::string* outName, uint64_t* outSteamId);

@@ -1899,10 +1899,7 @@ int __cdecl Lua_FO2MP_HostChatCommand(lua_State* L) {
         return 1;
     }
     uint8_t* sess = GetSession();
-    if (!IsHostActive(sess)) {
-        reinterpret_cast<fn_lua_pushstring_t>(kAddr_lua_pushstring)(L, "[FO2MP] Only the host can use commands.");
-        return 1;
-    }
+    const bool isHost = IsHostActive(sess);
 
     std::string line(raw);
     size_t sp = line.find(' ');
@@ -1916,7 +1913,71 @@ int __cdecl Lua_FO2MP_HostChatCommand(lua_State* L) {
 
     std::string reply;
     if (cmd == "/help") {
-        reply = "[FO2MP] /kick <name|#>, /ban <name|#>, /bans, /unban <# | name | all>";
+        reply = isHost
+            ? "[FO2MP] /ping, /invite, /bots <N>, /skill <1-4>, /kick, /ban, /bans, /unban"
+            : "[FO2MP] /ping, /invite, /help";
+    } else if (cmd == "/ping") {
+        auto players = SteamBridge::Instance().GetLobbyPlayersSnapshot();
+        if (players.empty()) {
+            int p = SteamBridge::Instance().GetCurrentLobbyPingMs();
+            reply = (p >= 0) ? ("[FO2MP] Ping to host: " + std::to_string(p) + "ms") : "[FO2MP] Ping: N/A";
+        } else {
+            reply = "[FO2MP] Ping: ";
+            size_t shown = 0;
+            for (const auto& pl : players) {
+                if (shown > 0) reply += ", ";
+                reply += pl.name;
+                if (pl.isSelf) {
+                    reply += " (you)";
+                } else if (pl.pingMs >= 0) {
+                    reply += " " + std::to_string(pl.pingMs) + "ms";
+                } else {
+                    reply += " ...";
+                }
+                if (++shown >= 8) break;
+            }
+        }
+    } else if (cmd == "/invite") {
+        if (SteamBridge::Instance().OpenSteamInviteDialog()) {
+            reply = "[FO2MP] Opened Steam invite overlay.";
+        } else {
+            reply = "[FO2MP] Steam lobby not ready for invites.";
+        }
+    } else if (!isHost) {
+        reply = "[FO2MP] Host-only command. Try /ping, /invite, /help";
+    } else if (cmd == "/bots") {
+        if (arg.empty()) {
+            std::lock_guard<std::mutex> lock(g_botMutex);
+            reply = "[FO2MP] AI bots: " + std::to_string(g_desiredBots) + " (use /bots <0-14>)";
+        } else {
+            int val = std::atoi(arg.c_str());
+            val = std::max(0, std::min(GetEffectiveMaxSlots() - 1, val));
+            {
+                std::lock_guard<std::mutex> lock(g_botMutex);
+                g_desiredBots = val;
+            }
+            reply = "[FO2MP] AI bots set to " + std::to_string(val);
+        }
+    } else if (cmd == "/skill") {
+        static const char* kSkillNames[] = {"", "EASY", "NORMAL", "HARD", "PRO"};
+        if (arg.empty()) {
+            int cur = std::max(1, std::min(4, g_desiredBotSkill));
+            reply = std::string("[FO2MP] AI skill: ") + kSkillNames[cur] + " (use /skill easy|normal|hard|pro)";
+        } else {
+            std::string low = arg;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            int v = 0;
+            if (low == "1" || low == "easy") v = 1;
+            else if (low == "2" || low == "normal") v = 2;
+            else if (low == "3" || low == "hard") v = 3;
+            else if (low == "4" || low == "pro") v = 4;
+            if (v >= 1 && v <= 4) {
+                g_desiredBotSkill = v;
+                reply = std::string("[FO2MP] AI skill set to ") + kSkillNames[v];
+            } else {
+                reply = "[FO2MP] Usage: /skill easy|normal|hard|pro (or 1-4)";
+            }
+        }
     } else if (cmd == "/bans") {
         auto bans = SteamBridge::Instance().GetBanListSnapshot();
         if (bans.empty()) {
@@ -2816,11 +2877,11 @@ bool PatchMultiplayerLobby(std::string& src) {
         "\t\t\tend, ICON(menu_multiplayer_lobby, \"icon_kick_player\") } )\r\n"
         "\t\tend");
 
-    // 2d. Intercept host slash commands (/kick, /ban, /bans, /unban, /help) in lobby chat
+    // 2d. Intercept slash commands (/ping, /invite, /bots, /skill, /kick, /ban, /bans, /unban, /help) in lobby chat
     ok &= ReplaceFirst(
         src,
         "Session:GetTextChat():AddLocalLine(texteditor:GetTextBufferUnicode(), Session:GetLocalPlayer(1).UId)",
-        "local _cmdReply = (Session:IsHost() and FO2MP_HostChatCommand) and FO2MP_HostChatCommand(texteditor:GetTextBuffer()) or \"\"\r\n"
+        "local _cmdReply = FO2MP_HostChatCommand and FO2MP_HostChatCommand(texteditor:GetTextBuffer()) or \"\"\r\n"
         "\t\t\tif _cmdReply and _cmdReply ~= \"\" then\r\n"
         "\t\t\t\tSession:GetTextChat():AddLocalLine(L(_cmdReply), Session:GetLocalPlayer(1).UId)\r\n"
         "\t\t\telse\r\n"

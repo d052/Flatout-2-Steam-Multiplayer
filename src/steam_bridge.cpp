@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include "steam_bridge.h"
 #include "logger.h"
@@ -345,6 +346,12 @@ struct BridgeState {
     std::deque<std::string> joinNotices;
     std::unordered_map<uint64_t, DWORD> lastJoinNoticeMs;
     std::string disconnectReason;
+    uint64_t invitedLobbyId = 0;
+    DWORD lastAntiCheatMs = 0;
+    DWORD acBaseTickMs = 0;
+    uint64_t acBaseWallMs = 0;
+    int acSpeedhackStrikes = 0;
+    uint64_t acBaselineTextHash = 0;
     uint32_t myFo14SessionId = 0;
     DWORD lastPingSyncMs = 0;
     DWORD lastRttLogMs = 0;
@@ -354,6 +361,74 @@ struct BridgeState {
 };
 
 BridgeState g_state;
+
+void UpdateRichPresenceLocked() {
+    if (!g_state.friendsIf) {
+        return;
+    }
+    if (g_state.currentLobbyId == 0) {
+        g_state.friendsIf->ClearRichPresence();
+        return;
+    }
+    std::string connectStr = "+connect_lobby " + std::to_string(g_state.currentLobbyId);
+    std::string groupStr = std::to_string(g_state.currentLobbyId);
+    int members = 1;
+    if (g_state.mmIf) {
+        int m = g_state.mmIf->GetNumLobbyMembers(CSteamID(g_state.currentLobbyId));
+        if (m > 0) members = m;
+    }
+    g_state.friendsIf->SetRichPresence("connect", connectStr.c_str());
+    g_state.friendsIf->SetRichPresence("steam_player_group", groupStr.c_str());
+    g_state.friendsIf->SetRichPresence("steam_player_group_size", std::to_string(members).c_str());
+    g_state.friendsIf->SetRichPresence("status", g_state.hostInRace ? "FO2MP: Racing online" : "FO2MP: In multiplayer lobby");
+}
+
+void HandleIncomingSteamInvite(uint64_t lobbyId) {
+    if (lobbyId == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    g_state.invitedLobbyId = lobbyId;
+    if (g_state.mmIf) {
+        g_state.mmIf->RequestLobbyData(CSteamID(lobbyId));
+    }
+    g_state.disconnectReason = "STEAM INVITE RECEIVED! GO TO ONLINE -> FIND GAME TO JOIN [INVITE] ROOM.";
+    LogInfo("SteamBridge: Received Steam invite for lobby %llu", static_cast<unsigned long long>(lobbyId));
+}
+
+class LobbyJoinRequestedCb final : public CCallbackBase {
+public:
+    void Run(void* pvParam) override {
+        if (!pvParam) return;
+        const auto* ev = static_cast<const GameLobbyJoinRequested_t*>(pvParam);
+        HandleIncomingSteamInvite(ev->m_steamIDLobby.ConvertToUint64());
+    }
+    void Run(void* pvParam, bool, SteamAPICall_t) override { Run(pvParam); }
+    int GetCallbackSizeBytes() override { return sizeof(GameLobbyJoinRequested_t); }
+};
+
+class RichPresenceJoinRequestedCb final : public CCallbackBase {
+public:
+    void Run(void* pvParam) override {
+        if (!pvParam) return;
+        const auto* ev = static_cast<const GameRichPresenceJoinRequested_t*>(pvParam);
+        const char* p = std::strstr(ev->m_rgchConnect, "+connect_lobby");
+        if (p) {
+            p += 14;
+            while (*p == ' ' || *p == '\t') ++p;
+            uint64_t lid = _strtoui64(p, nullptr, 10);
+            if (lid != 0) {
+                HandleIncomingSteamInvite(lid);
+            }
+        }
+    }
+    void Run(void* pvParam, bool, SteamAPICall_t) override { Run(pvParam); }
+    int GetCallbackSizeBytes() override { return sizeof(GameRichPresenceJoinRequested_t); }
+};
+
+LobbyJoinRequestedCb g_lobbyInviteCb;
+RichPresenceJoinRequestedCb g_rpInviteCb;
+bool g_inviteCbsRegistered = false;
 
 void CloseAllPeersLocked() {
     for (auto& p : g_state.peers) {
@@ -379,6 +454,7 @@ void LeaveAndResetSessionLocked() {
         g_state.mmIf->LeaveLobby(CSteamID(g_state.currentLobbyId));
     }
     g_state.currentLobbyId = 0;
+    UpdateRichPresenceLocked();
     g_state.pendingJoinLobbyId = 0;
     g_state.isHosting = false;
     g_state.createLobbyCall = 0;
@@ -1562,6 +1638,7 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
                 g_state.slotOrder.push_back(g_state.mySteamId);
                 EnsureP2PListenReadyLocked();
                 PublishHostLobbyMetadataLocked();
+                UpdateRichPresenceLocked();
                 LogInfo("SteamBridge: Created public Steam Lobby %llu (subnet 10.240.%u.x)",
                         static_cast<unsigned long long>(g_state.currentLobbyId),
                         g_state.currentSubnet);
@@ -1584,7 +1661,11 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
             if (ok && !failed && res.m_EChatRoomEnterResponse == k_EChatRoomEnterResponseSuccess) {
                 g_state.currentLobbyId = res.m_ulSteamIDLobby;
                 g_state.currentSubnet = SubnetForLobby(g_state.currentLobbyId);
+                if (g_state.invitedLobbyId == g_state.currentLobbyId) {
+                    g_state.invitedLobbyId = 0;
+                }
                 EnsureP2PListenReadyLocked();
+                UpdateRichPresenceLocked();
                 LogInfo("SteamBridge: Joined Steam Lobby %llu!",
                         static_cast<unsigned long long>(g_state.currentLobbyId));
 
@@ -1663,6 +1744,22 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
                     }
                     e.advBytes = std::move(advBytes);
                     entries.push_back(std::move(e));
+                }
+
+                if (g_state.invitedLobbyId != 0) {
+                    for (size_t i = 0; i < entries.size(); ++i) {
+                        if (entries[i].info.lobbyId == g_state.invitedLobbyId) {
+                            if (entries[i].info.roomName.rfind("[INVITE] ", 0) != 0) {
+                                entries[i].info.roomName = "[INVITE] " + entries[i].info.roomName;
+                            }
+                            if (i > 0) {
+                                CachedLobbyEntry inv = std::move(entries[i]);
+                                entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
+                                entries.insert(entries.begin(), std::move(inv));
+                            }
+                            break;
+                        }
+                    }
                 }
 
                 g_state.discoveredLobbies = std::move(entries);
@@ -1936,6 +2033,130 @@ void MaybeProbeLocalHostLocked(DWORD nowMs) {
     }
 }
 
+uint64_t GetWallClockMs() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui{};
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    return ui.QuadPart / 10000ULL;
+}
+
+uint64_t HashExeTextSection() {
+    HMODULE exe = GetModuleHandleA(nullptr);
+    if (!exe) return 0;
+    const auto* base = reinterpret_cast<const uint8_t*>(exe);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    const auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (std::memcmp(sec[i].Name, ".text", 5) == 0 && sec[i].Misc.VirtualSize > 0) {
+            const uint8_t* ptr = base + sec[i].VirtualAddress;
+            const size_t sz = sec[i].Misc.VirtualSize;
+            uint64_t h = 14695981039346656037ULL;
+            for (size_t j = 0; j < sz; ++j) {
+                h ^= ptr[j];
+                h *= 1099511628211ULL;
+            }
+            return h;
+        }
+    }
+    return 0;
+}
+
+bool DetectCheatProcessRunning(std::string* outProcName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    PROCESSENTRY32 pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32First(snap, &pe)) {
+        do {
+            std::string name(pe.szExeFile);
+            std::string low = name;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (low.find("cheatengine") != std::string::npos ||
+                low.find("artmoney") != std::string::npos ||
+                low.find("wemod") != std::string::npos ||
+                low.find("plitch") != std::string::npos ||
+                (low.find("flatout") != std::string::npos && low.find("trainer") != std::string::npos) ||
+                (low.find("fling") != std::string::npos && low.find("trainer") != std::string::npos)) {
+                if (outProcName) *outProcName = name;
+                found = true;
+                break;
+            }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+void CheckAntiCheatLocked(DWORD nowMs) {
+    if (g_state.currentLobbyId == 0) {
+        g_state.acBaseTickMs = 0;
+        g_state.acBaseWallMs = 0;
+        g_state.acSpeedhackStrikes = 0;
+        return;
+    }
+    if (g_state.lastAntiCheatMs != 0 && (nowMs - g_state.lastAntiCheatMs) < 4000) {
+        return;
+    }
+    g_state.lastAntiCheatMs = nowMs;
+
+    // 1. Detect known cheat tools / trainers
+    std::string cheatProc;
+    if (DetectCheatProcessRunning(&cheatProc)) {
+        LogInfo("AntiCheat: Detected forbidden process '%s' during multiplayer!", cheatProc.c_str());
+        LeaveAndResetSessionLocked();
+        g_state.disconnectReason = "ANTI-CHEAT: CLOSE CHEAT ENGINE / TRAINER TO PLAY ONLINE.";
+        return;
+    }
+
+    // 2. Speedhack check (compare GetTickCount vs Windows wall clock)
+    const uint64_t wallMs = GetWallClockMs();
+    if (g_state.acBaseWallMs != 0 && wallMs > g_state.acBaseWallMs) {
+        const uint64_t wallDelta = wallMs - g_state.acBaseWallMs;
+        const uint64_t tickDelta = static_cast<uint64_t>(nowMs - g_state.acBaseTickMs);
+        if (wallDelta >= 3500 && wallDelta <= 15000) {
+            if (tickDelta * 100 > wallDelta * 125) {
+                ++g_state.acSpeedhackStrikes;
+                LogInfo("AntiCheat: Speedhack strike %d (tickDelta=%llu wallDelta=%llu)",
+                        g_state.acSpeedhackStrikes,
+                        static_cast<unsigned long long>(tickDelta),
+                        static_cast<unsigned long long>(wallDelta));
+                if (g_state.acSpeedhackStrikes >= 2) {
+                    LeaveAndResetSessionLocked();
+                    g_state.disconnectReason = "ANTI-CHEAT: SPEEDHACK DETECTED.";
+                    return;
+                }
+            } else {
+                g_state.acSpeedhackStrikes = 0;
+            }
+        }
+    }
+    g_state.acBaseTickMs = nowMs;
+    g_state.acBaseWallMs = wallMs;
+
+    // 3. Runtime .text code integrity check (catches trainers patching nitro/physics mid-session)
+    const uint64_t curHash = HashExeTextSection();
+    if (curHash != 0) {
+        if (g_state.acBaselineTextHash == 0) {
+            g_state.acBaselineTextHash = curHash;
+        } else if (curHash != g_state.acBaselineTextHash) {
+            LogInfo("AntiCheat: FlatOut2.exe .text integrity mismatch (base=%llx cur=%llx)!",
+                    static_cast<unsigned long long>(g_state.acBaselineTextHash),
+                    static_cast<unsigned long long>(curHash));
+            LeaveAndResetSessionLocked();
+            g_state.disconnectReason = "ANTI-CHEAT: GAME MEMORY MODIFICATION DETECTED.";
+            return;
+        }
+    }
+}
+
 void WorkerThreadProc() {
     while (g_state.running.load()) {
         bool activeSession = false;
@@ -1963,6 +2184,7 @@ void WorkerThreadProc() {
 
             if (g_state.currentLobbyId != 0) {
                 SyncLobbySlotsAndPingsLocked(nowMs);
+                CheckAntiCheatLocked(nowMs);
                 activeSession = true;
             }
         }
@@ -2031,6 +2253,32 @@ bool SteamBridge::Initialize() {
     g_state.utilsIf->InitRelayNetworkAccess();
     g_state.utilsIf->SetGlobalCallback_SteamNetConnectionStatusChanged(&OnConnectionStatusChangedStatic);
 
+    // Register Steam friend invite callbacks dynamically (no static steam_api.lib link needed)
+    using fn_RegCb_t = void(__cdecl*)(CCallbackBase*, int);
+    auto pRegCb = reinterpret_cast<fn_RegCb_t>(GetProcAddress(steamMod, "SteamAPI_RegisterCallback"));
+    if (pRegCb && !g_inviteCbsRegistered) {
+        pRegCb(&g_lobbyInviteCb, GameLobbyJoinRequested_t::k_iCallback);
+        pRegCb(&g_rpInviteCb, GameRichPresenceJoinRequested_t::k_iCallback);
+        g_inviteCbsRegistered = true;
+    }
+
+    // Check if game was launched via Steam "Join Game" (+connect_lobby <id>)
+    const char* cmdLine = GetCommandLineA();
+    if (cmdLine) {
+        const char* p = std::strstr(cmdLine, "+connect_lobby");
+        if (p) {
+            p += 14;
+            while (*p == ' ' || *p == '\t') ++p;
+            uint64_t lid = _strtoui64(p, nullptr, 10);
+            if (lid != 0) {
+                g_state.invitedLobbyId = lid;
+                g_state.mmIf->RequestLobbyData(CSteamID(lid));
+                g_state.disconnectReason = "STEAM INVITE RECEIVED! GO TO ONLINE -> FIND GAME TO JOIN [INVITE] ROOM.";
+                LogInfo("SteamBridge: Launch invite detected for lobby %llu", static_cast<unsigned long long>(lid));
+            }
+        }
+    }
+
     g_state.running.store(true);
     g_state.worker = std::thread(WorkerThreadProc);
     LogInfo("SteamBridge initialized for %s (%llu).",
@@ -2047,6 +2295,15 @@ void SteamBridge::Shutdown() {
     }
 
     std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (g_inviteCbsRegistered && g_state.steamMod) {
+        using fn_UnregCb_t = void(__cdecl*)(CCallbackBase*);
+        auto pUnregCb = reinterpret_cast<fn_UnregCb_t>(GetProcAddress(g_state.steamMod, "SteamAPI_UnregisterCallback"));
+        if (pUnregCb) {
+            pUnregCb(&g_lobbyInviteCb);
+            pUnregCb(&g_rpInviteCb);
+        }
+        g_inviteCbsRegistered = false;
+    }
     LeaveAndResetSessionLocked();
     if (g_state.probeSock != INVALID_SOCKET) {
         CloseRawSocket(g_state.probeSock);
@@ -2544,6 +2801,27 @@ std::string SteamBridge::PopDisconnectReason() {
     std::string msg = std::move(g_state.disconnectReason);
     g_state.disconnectReason.clear();
     return msg;
+}
+
+bool SteamBridge::OpenSteamInviteDialog() {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (!g_state.friendsIf || g_state.currentLobbyId == 0) {
+        return false;
+    }
+    g_state.friendsIf->ActivateGameOverlayInviteDialog(CSteamID(g_state.currentLobbyId));
+    LogInfo("SteamBridge: Opened Steam invite overlay for lobby %llu",
+            static_cast<unsigned long long>(g_state.currentLobbyId));
+    return true;
+}
+
+void SteamBridge::ForceDisconnectForAntiCheat(const char* reason) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (g_state.currentLobbyId == 0 && g_state.peers.empty()) {
+        return;
+    }
+    LeaveAndResetSessionLocked();
+    g_state.disconnectReason = (reason && reason[0]) ? reason : "ANTI-CHEAT: DISCONNECTED FROM MULTIPLAYER.";
+    LogInfo("SteamBridge: ForceDisconnectForAntiCheat -> %s", g_state.disconnectReason.c_str());
 }
 
 bool SteamBridge::KickPeerByNameOrSlot(const std::string& query, std::string* outName, uint64_t* outSteamId) {
