@@ -562,25 +562,97 @@ void EnsureP2PListenReadyLocked() {
 }
 
 size_t EnsurePeerLocked(uint64_t steamId, uint64_t lobbyId, uint32_t preferredVirtualIpNet) {
+    uint64_t effectiveLobbyId = lobbyId ? lobbyId : g_state.currentLobbyId;
+    uint8_t targetSubnet = effectiveLobbyId ? SubnetForLobby(effectiveLobbyId) : g_state.currentSubnet;
+
+    auto allocateFreeSlotInSubnet = [&](uint8_t subnet) -> uint32_t {
+        for (uint8_t slot = 2; slot < 254; ++slot) {
+            uint32_t candidate = MakeVirtualIpNet(subnet, slot);
+            if (g_state.ipToPeerIdx.find(candidate) == g_state.ipToPeerIdx.end()) {
+                return candidate;
+            }
+        }
+        return 0;
+    };
+
     auto it = g_state.steamToPeerIdx.find(steamId);
     if (it != g_state.steamToPeerIdx.end()) {
         size_t idx = it->second;
+        VirtualPeer& existing = g_state.peers[idx];
+
+        // Do not disturb a peer actively bound to our current lobby when a background
+        // server-browser refresh references a different lobby.
+        if (g_state.currentLobbyId != 0 && existing.lobbyId == g_state.currentLobbyId &&
+            lobbyId != 0 && lobbyId != g_state.currentLobbyId) {
+            return idx;
+        }
+
         if (lobbyId != 0) {
-            g_state.peers[idx].lobbyId = lobbyId;
+            existing.lobbyId = lobbyId;
+        }
+
+        uint32_t curIpHost = ntohl(existing.virtualIpNet);
+        uint8_t curSubnet = static_cast<uint8_t>((curIpHost >> 8) & 0xFFu);
+        uint8_t curSlot = static_cast<uint8_t>(curIpHost & 0xFFu);
+
+        bool needRemap = false;
+        if (existing.virtualIpNet == 0) {
+            needRemap = true;
+        } else if (effectiveLobbyId != 0 && curSubnet != targetSubnet) {
+            needRemap = true;
+        } else if (preferredVirtualIpNet != 0 && preferredVirtualIpNet != existing.virtualIpNet) {
+            // Only switch to preferredVirtualIpNet if it is not already owned by another peer.
+            auto ipIt = g_state.ipToPeerIdx.find(preferredVirtualIpNet);
+            if (ipIt == g_state.ipToPeerIdx.end() || ipIt->second == idx) {
+                needRemap = true;
+            }
+        } else if (preferredVirtualIpNet == 0 && curSlot == 1) {
+            // Caller requested a non-host slot; never leave a non-host peer on slot .1.
+            needRemap = true;
+        }
+
+        if (needRemap) {
+            uint32_t oldIp = existing.virtualIpNet;
+            auto oldIt = g_state.ipToPeerIdx.find(oldIp);
+            if (oldIt != g_state.ipToPeerIdx.end() && oldIt->second == idx) {
+                g_state.ipToPeerIdx.erase(oldIt);
+            }
+
+            uint32_t newIp = 0;
+            if (preferredVirtualIpNet != 0) {
+                auto prefIt = g_state.ipToPeerIdx.find(preferredVirtualIpNet);
+                if (prefIt == g_state.ipToPeerIdx.end() || prefIt->second == idx) {
+                    newIp = preferredVirtualIpNet;
+                }
+            }
+            if (newIp == 0) {
+                newIp = allocateFreeSlotInSubnet(targetSubnet);
+            }
+
+            existing.virtualIpNet = newIp;
+            if (newIp != 0) {
+                g_state.ipToPeerIdx[newIp] = idx;
+                if (existing.injectPortHost != 0) {
+                    g_state.injectPortToIpNet[existing.injectPortHost] = newIp;
+                }
+            }
+            LogInfo("SteamBridge: remapped peer steamId=%llu -> %s (was %s)",
+                    static_cast<unsigned long long>(steamId),
+                    FormatIpNet(newIp).c_str(),
+                    FormatIpNet(oldIp).c_str());
         }
         return idx;
     }
 
     uint32_t virtIp = preferredVirtualIpNet;
+    if (virtIp != 0 && g_state.ipToPeerIdx.find(virtIp) != g_state.ipToPeerIdx.end()) {
+        LogInfo("SteamBridge: virtual IP %s already in use, assigning free slot for steamId=%llu",
+                FormatIpNet(virtIp).c_str(),
+                static_cast<unsigned long long>(steamId));
+        virtIp = 0;
+    }
     if (virtIp == 0) {
-        uint8_t subnet = SubnetForLobby(lobbyId ? lobbyId : g_state.currentLobbyId);
-        for (uint8_t slot = 2; slot < 254; ++slot) {
-            uint32_t candidate = MakeVirtualIpNet(subnet, slot);
-            if (g_state.ipToPeerIdx.find(candidate) == g_state.ipToPeerIdx.end()) {
-                virtIp = candidate;
-                break;
-            }
-        }
+        virtIp = allocateFreeSlotInSubnet(targetSubnet);
     }
 
     uint16_t injectPort = 0;
@@ -661,7 +733,7 @@ uint32_t GetMyVirtualIpNetLocked() {
                 if (colon == std::string::npos) continue;
                 int slot = std::atoi(token.substr(0, colon).c_str());
                 uint64_t sid = _strtoui64(token.substr(colon + 1).c_str(), nullptr, 10);
-                if (sid == g_state.mySteamId && slot >= 1 && slot < 254) {
+                if (sid == g_state.mySteamId && slot >= 2 && slot < 254) {
                     return MakeVirtualIpNet(subnet, static_cast<uint8_t>(slot));
                 }
             }
@@ -1005,8 +1077,9 @@ int ResolvePeerPingForUiLocked(VirtualPeer& peer) {
     return -1;
 }
 
-// Prefix "[XXms] " onto UTF-16LE player names in FO14 0x23 -> 0x2E profile records
-// (signature: 2E <u16 len> <2B subId> 76 07 B0 <8B uid> 64 <1B flags> <UTF-16LE name\0>)
+// Capture remote player's in-game profile name from FO14 0x2E records (for /kick & /ban by nick).
+// Ping prefixes "[XXms] " are shown only in the server browser (Online/LAN list) and via /ping in chat,
+// not stamped onto player names inside the lobby or race.
 void PatchPlayerNamePingLocked(std::vector<uint8_t>& pkt, uint16_t destPortHost, VirtualPeer& peer) {
     if (destPortHost != 23756 || pkt.size() < 40 || std::memcmp(pkt.data() + 10, "FO14", 4) != 0) {
         return;
@@ -1039,156 +1112,25 @@ void PatchPlayerNamePingLocked(std::vector<uint8_t>& pkt, uint16_t destPortHost,
                 break;
             }
         }
-        if (!validUtf16 || nulOff <= nameOff || HasPingPrefixUtf16(pkt.data() + nameOff, nulOff - nameOff)) {
+        if (!validUtf16 || nulOff <= nameOff) {
             continue;
         }
 
-        // Capture remote player's in-game profile name (UTF-16LE -> UTF-8) for /kick & /ban by in-game nick
-        {
-            const int wlen = static_cast<int>((nulOff - nameOff) / 2);
-            if (wlen > 0 && wlen <= 32) {
-                std::wstring wn(static_cast<size_t>(wlen), L'\0');
-                for (int wi = 0; wi < wlen; ++wi) {
-                    const size_t o = nameOff + static_cast<size_t>(wi) * 2;
-                    wn[static_cast<size_t>(wi)] = static_cast<wchar_t>(pkt[o] | (pkt[o + 1] << 8));
-                }
-                int u8len = WideCharToMultiByte(CP_UTF8, 0, wn.c_str(), wlen, nullptr, 0, nullptr, nullptr);
-                if (u8len > 0) {
-                    std::string u8(static_cast<size_t>(u8len), '\0');
-                    WideCharToMultiByte(CP_UTF8, 0, wn.c_str(), wlen, &u8[0], u8len, nullptr, nullptr);
-                    peer.inGameName = u8;
-                }
+        const int wlen = static_cast<int>((nulOff - nameOff) / 2);
+        if (wlen > 0 && wlen <= 32) {
+            std::wstring wn(static_cast<size_t>(wlen), L'\0');
+            for (int wi = 0; wi < wlen; ++wi) {
+                const size_t o = nameOff + static_cast<size_t>(wi) * 2;
+                wn[static_cast<size_t>(wi)] = static_cast<wchar_t>(pkt[o] | (pkt[o + 1] << 8));
+            }
+            int u8len = WideCharToMultiByte(CP_UTF8, 0, wn.c_str(), wlen, nullptr, 0, nullptr, nullptr);
+            if (u8len > 0) {
+                std::string u8(static_cast<size_t>(u8len), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, wn.c_str(), wlen, &u8[0], u8len, nullptr, nullptr);
+                peer.inGameName = u8;
             }
         }
-
-        // Find enclosing 0x23 <u16 len23> record so all container lengths stay consistent
-        size_t pos23 = SIZE_MAX;
-        uint16_t len23 = 0;
-        if (pos2E >= 18) {
-            for (size_t p = pos2E - 4; p >= 14; --p) {
-                if (pkt[p] == 0x23) {
-                    uint16_t candLen = static_cast<uint16_t>(pkt[p + 1]) | (static_cast<uint16_t>(pkt[p + 2]) << 8);
-                    size_t candEnd = p + 2 + candLen;
-                    if (candEnd >= end2E && candEnd <= pkt.size() &&
-                        (p == pos2E - 4 || candEnd == pkt.size() || candEnd == pkt.size() - 1 ||
-                         pkt[candEnd] == 0x23 || pkt[candEnd] == 0x2E || pkt[candEnd] == 0x25 ||
-                         pkt[candEnd] == 0x04 || pkt[candEnd] == 0x03)) {
-                        pos23 = p;
-                        len23 = candLen;
-                        break;
-                    }
-                }
-                if (p == 14) break;
-            }
-        }
-        int pingMs = ResolvePeerPingForUiLocked(peer);
-        std::vector<uint8_t> prefix = BuildUtf16PingPrefix(pingMs);
-        size_t nameBytes = nulOff - nameOff;
-        if (prefix.empty() || nameBytes + prefix.size() > 62 || pkt.size() + prefix.size() > 1400) {
-            continue;
-        }
-
-        uint16_t delta = static_cast<uint16_t>(prefix.size());
-        pkt.insert(pkt.begin() + static_cast<ptrdiff_t>(nameOff), prefix.begin(), prefix.end());
-
-        uint16_t newLen2E = static_cast<uint16_t>(len2E + delta);
-        pkt[pos2E + 1] = static_cast<uint8_t>(newLen2E & 0xFF);
-        pkt[pos2E + 2] = static_cast<uint8_t>((newLen2E >> 8) & 0xFF);
-
-        if (pos23 != SIZE_MAX) {
-            uint16_t newLen23 = static_cast<uint16_t>(len23 + delta);
-            pkt[pos23 + 1] = static_cast<uint8_t>(newLen23 & 0xFF);
-            pkt[pos23 + 2] = static_cast<uint8_t>((newLen23 >> 8) & 0xFF);
-        }
-
-        uint16_t outerLen = static_cast<uint16_t>(pkt.size() - 2);
-        pkt[0] = static_cast<uint8_t>(outerLen & 0xFF);
-        pkt[1] = static_cast<uint8_t>((outerLen >> 8) & 0xFF);
-
-        LogInfo("SteamBridge: tagged peer %s player name with [%dms] (with23=%d pkt len=%zu)",
-                FormatIpNet(peer.virtualIpNet).c_str(), pingMs, pos23 != SIZE_MAX ? 1 : 0, pkt.size());
-        pos2E = end2E + delta - 1;
-    }
-
-    // Pass 2: Host session/profile 0x1C records (prop 5 room info @ sh=1, prop 6 host player profile @ sh=2)
-    std::vector<uint8_t> expectedHostUtf16 = GetHostNameUtf16LeLocked(peer.lobbyId);
-    for (size_t pos1C = 18; pos1C + 26 <= pkt.size(); ++pos1C) {
-        if (pkt[pos1C] != 0x1C) {
-            continue;
-        }
-        uint16_t propId = static_cast<uint16_t>(pkt[pos1C + 3]) | (static_cast<uint16_t>(pkt[pos1C + 4]) << 8);
-        if (propId != 5 && propId != 6) {
-            continue;
-        }
-        uint16_t len1C = static_cast<uint16_t>(pkt[pos1C + 1]) | (static_cast<uint16_t>(pkt[pos1C + 2]) << 8);
-        size_t end1C = pos1C + 2 + len1C;
-        if (end1C > pkt.size()) {
-            continue;
-        }
-
-        size_t nameByte = 0;
-        uint8_t nameSh = 0;
-        size_t nameBytes = 0;
-        bool matched = false;
-
-        if (propId == 5 && len1C >= 42) {
-            std::vector<uint8_t> hdr;
-            if (ReadShiftedBytes(pkt, pos1C + 5, 1, 36, hdr) &&
-                hdr[28] == 0x5C && hdr[29] == 0xCC &&
-                hdr[30] == 0 && hdr[31] == 0 && hdr[32] == 0 && hdr[33] == 0 && hdr[34] == 0 && hdr[35] == 0 &&
-                ValidateUtf16ShiftedName(pkt, pos1C + 5 + 36, 1, end1C, &nameBytes)) {
-                nameByte = pos1C + 5 + 36;
-                nameSh = 1;
-                matched = true;
-            }
-        } else if (propId == 6 && len1C >= 26 && pkt[pos1C + 5] == 0xFF && pkt[pos1C + 6] == 0xFF) {
-            if (!expectedHostUtf16.empty()) {
-                for (size_t off = pos1C + 5; off + expectedHostUtf16.size() + 2 <= end1C && !matched; ++off) {
-                    for (uint8_t sh = 0; sh < 8; ++sh) {
-                        std::vector<uint8_t> cand;
-                        if (ReadShiftedBytes(pkt, off, sh, expectedHostUtf16.size() + 2, cand) &&
-                            std::memcmp(cand.data(), expectedHostUtf16.data(), expectedHostUtf16.size()) == 0 &&
-                            cand[expectedHostUtf16.size()] == 0 && cand[expectedHostUtf16.size() + 1] == 0) {
-                            nameByte = off;
-                            nameSh = sh;
-                            nameBytes = expectedHostUtf16.size();
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!matched && ValidateUtf16ShiftedName(pkt, pos1C + 5 + 17, 2, end1C, &nameBytes)) {
-                nameByte = pos1C + 5 + 17;
-                nameSh = 2;
-                matched = true;
-            }
-        }
-
-        if (!matched) {
-            continue;
-        }
-
-        int pingMs = ResolvePeerPingForUiLocked(peer);
-        std::vector<uint8_t> prefix = BuildUtf16PingPrefix(pingMs);
-        if (prefix.empty() || nameBytes + prefix.size() > 62 || pkt.size() + prefix.size() > 1400) {
-            continue;
-        }
-
-        uint16_t delta = static_cast<uint16_t>(prefix.size());
-        InsertShiftedBytes(pkt, nameByte, nameSh, prefix);
-
-        uint16_t newLen1C = static_cast<uint16_t>(len1C + delta);
-        pkt[pos1C + 1] = static_cast<uint8_t>(newLen1C & 0xFF);
-        pkt[pos1C + 2] = static_cast<uint8_t>((newLen1C >> 8) & 0xFF);
-
-        uint16_t outerLen = static_cast<uint16_t>(pkt.size() - 2);
-        pkt[0] = static_cast<uint8_t>(outerLen & 0xFF);
-        pkt[1] = static_cast<uint8_t>((outerLen >> 8) & 0xFF);
-
-        LogInfo("SteamBridge: tagged peer %s prop%u host name with [%dms] (sh=%u off=%zu pkt len=%zu)",
-                FormatIpNet(peer.virtualIpNet).c_str(), propId, pingMs, nameSh, nameByte - pos1C, pkt.size());
-        pos1C = end1C + delta - 1;
+        pos2E = end2E - 1;
     }
 }
 
@@ -1523,6 +1465,7 @@ void SyncLobbySlotsAndPingsLocked(DWORD nowMs) {
         // Client reads "fo2_peers" so everyone agrees on 10.240.<subnet>.<slot>
         const char* peersStr = g_state.mmIf->GetLobbyData(lobby, "fo2_peers");
         if (peersStr && peersStr[0] != '\0') {
+            uint64_t ownerId = owner.IsValid() ? owner.ConvertToUint64() : 0;
             std::istringstream iss(peersStr);
             std::string token;
             while (std::getline(iss, token, ',')) {
@@ -1531,7 +1474,10 @@ void SyncLobbySlotsAndPingsLocked(DWORD nowMs) {
                 int slot = std::atoi(token.substr(0, colon).c_str());
                 uint64_t sid = _strtoui64(token.substr(colon + 1).c_str(), nullptr, 10);
                 if (slot >= 1 && slot < 254 && sid != 0 && sid != g_state.mySteamId) {
-                    EnsurePeerLocked(sid, g_state.currentLobbyId, MakeVirtualIpNet(subnet, static_cast<uint8_t>(slot)));
+                    uint32_t prefIp = (slot == 1 && ownerId != 0 && sid != ownerId)
+                        ? 0u
+                        : MakeVirtualIpNet(subnet, static_cast<uint8_t>(slot));
+                    EnsurePeerLocked(sid, g_state.currentLobbyId, prefIp);
                 }
             }
         }
@@ -1646,6 +1592,8 @@ void ProcessAsyncCallsLocked(DWORD nowMs) {
             g_state.createLobbyCall = 0;
 
             if (ok && !failed && res.m_eResult == k_EResultOK && g_state.isHosting) {
+                // Drop any stale peer mappings left over from browsing servers before hosting
+                CloseAllPeersLocked();
                 g_state.currentLobbyId = res.m_ulSteamIDLobby;
                 g_state.currentSubnet = SubnetForLobby(g_state.currentLobbyId);
                 g_state.slotOrder.clear();
